@@ -930,8 +930,51 @@ function copyShape() {
   const shape = selectedShapes()?.shapes.find(s => s.id === selectedShapeId);
   if (!shape) return false;
   copiedShape = { ...shape };
+  copiedClips = null;
   return true;
 }
+
+// Copy and paste of clips. Each copied clip remembers the track it came from, so a paste can put it
+// back on that track, or failing that on one of the same sort.
+interface CopiedClip { clip: Clip; trackId: string; kind: Track['kind']; effect?: EffectKind; audio?: boolean }
+let copiedClips: CopiedClip[] | null = null;
+function copyClips() {
+  const found = selectedIds().map(id => findClip(id)!);
+  if (!found.length) return false;
+  copiedClips = found.map(({ clip, track }) => ({ clip: JSON.parse(JSON.stringify(clip)), trackId: track.id, kind: track.kind, effect: track.effect, audio: track.audio }));
+  copiedShape = null;
+  return true;
+}
+/** Paste the copied clips with the earliest starting at the playhead, keeping their timing relative to each other. */
+function pasteClips() {
+  if (!copiedClips?.length) return false;
+  const shift = time - Math.min(...copiedClips.map(o => o.clip.start));
+  const links = new Map<string, string>(); // clips that were merged with each other stay merged, as a new group
+  const pasted: Clip[] = [];
+  for (const o of copiedClips) {
+    if (o.clip.type !== 'shapes' && !media.has(o.clip.mediaId)) continue; // its file has gone (a new project was started)
+    const c: Clip = JSON.parse(JSON.stringify(o.clip));
+    c.id = newId('c');
+    c.start += shift;
+    if (c.link) c.link = links.get(c.link) ?? links.set(c.link, newId('l')).get(c.link);
+    const fits = (tr: Track) => tr.kind === o.kind && tr.effect === o.effect && !!tr.audio === !!o.audio && !overlaps(tr, c, c.start);
+    const track = state.tracks.filter(tr => tr.id === o.trackId).find(fits) || state.tracks.find(fits)
+      || (o.kind === 'shapes' ? addTrack('shapes', o.effect!) : addTrack('media', !!o.audio));
+    track.clips.push(c);
+    pasted.push(c);
+  }
+  if (!pasted.length) return false;
+  extraSel.clear();
+  pasted.forEach(c => extraSel.add(c.id));
+  selectedId = pasted[0].id;
+  shapeFocused = false;
+  seek(Math.max(...pasted.map(c => c.start + c.dur))); // so pasting again carries on from where this one ended
+  changed();
+  return true;
+}
+/** Ctrl+C / Ctrl+V: the shape picked on the preview if that was picked last, otherwise the selected clips. */
+const copySelection = () => (shapeFocused && copyShape()) || copyClips();
+const pasteSelection = () => (copiedShape ? pasteShape() : pasteClips());
 function pasteShape() {
   const c = selectedShapes();
   if (!c || !copiedShape) return false;
@@ -1217,6 +1260,8 @@ tlInner.addEventListener('contextmenu', e => {
   if (selLinks.some(Boolean)) items.push(['Unmerge', 'U', demergeSelected]);
   else if (n === 1 && c.type === 'video' && !c.noAudio) items.push(['Detach audio', 'U', demergeSelected]);
   if (n === 1 && time > c.start + MIN_DUR && time < c.start + c.dur - MIN_DUR) items.push(['Split at playhead', 'S', splitAtPlayhead]);
+  items.push([n > 1 ? `Copy ${n} clips` : 'Copy', 'Ctrl+C', copyClips]);
+  if (copiedClips) items.push(['Paste at playhead', 'Ctrl+V', pasteClips]);
   items.push([n > 1 ? `Delete ${n} clips` : 'Delete', 'Del', deleteSelected]);
   openMenu(e.clientX, e.clientY, items);
 });
@@ -1533,8 +1578,8 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === 'escape') closeMenu();
   if (e.ctrlKey || e.metaKey) {
-    if (k === 'c' && copyShape()) e.preventDefault();
-    if (k === 'v' && pasteShape()) e.preventDefault();
+    if (k === 'c' && copySelection()) e.preventDefault();
+    if (k === 'v' && pasteSelection()) e.preventDefault();
     if (k === 's') { e.preventDefault(); saveProjectFile(); }
     if (k === 'o') { e.preventDefault(); openInput.click(); }
     if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
