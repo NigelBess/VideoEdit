@@ -15,7 +15,8 @@ const fmt = (t: number) => {
 };
 
 const FPS = 30;
-const HDR_W = 160; // width of the track-name column; matches .hdr in style.css
+const PEAK_RATE = 50; // waveform points kept per second of audio
+const HDR_W = 140; // width of the track-name column; matches .hdr in style.css
 const MIN_DUR = 0.1;
 const EPS = 1e-6;
 
@@ -41,7 +42,11 @@ const extraSel = new Set<string>();        // further clips added with Shift+cli
 let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
 let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
 let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
-interface Take { rec: MediaRecorder; start: number; trackId?: string }
+interface Take {
+  rec: MediaRecorder; start: number; trackId: string;
+  // what the microphone is hearing, for the waveform drawn while the take grows
+  analyser: AnalyserNode; scratch: Float32Array<ArrayBuffer>; peaks: number[]; drawn: number;
+}
 let recording: Take | null = null; // microphone take in progress
 
 const timed = (c: Clip): c is AVClip => c.type === 'video' || c.type === 'audio';
@@ -224,13 +229,14 @@ function mediaType(f: File): Media['type'] | null {
   return null;
 }
 
-async function importFiles(files: File[]): Promise<Media[]> {
+async function importFiles(files: File[], peaks?: number[]): Promise<Media[]> {
   const added: Media[] = [];
   for (const f of files) {
     const type = mediaType(f);
     if (!type) { toast(`${f.name}: not a video, audio or image file`); continue; }
     const url = URL.createObjectURL(f);
     const m: Media = { id: newId('m'), name: f.name, type, url, duration: 5, width: 0, height: 0 };
+    if (peaks) m.peaks = peaks;
     try {
       if (type === 'image') {
         const img = new Image();
@@ -252,6 +258,9 @@ async function importFiles(files: File[]): Promise<Media[]> {
         }
         if (!isFinite(el.duration)) throw new Error('unknown duration');
         m.duration = el.duration;
+        if (type === 'audio' && !m.peaks && f.size < 200e6) { // sound files get a waveform too; skip ones too big to decode whole
+          try { ensureAudio(); m.peaks = peaksOf(await actx.decodeAudioData(await f.arrayBuffer())); } catch {}
+        }
         if (el instanceof HTMLVideoElement) { m.width = el.videoWidth; m.height = el.videoHeight; }
         el.removeAttribute('src'); el.load();
       }
@@ -533,6 +542,7 @@ function tick() {
   syncMedia();
   draw();
   updatePlayhead();
+  updateTake();
   if (exporting) exportProgress.value = time / exporting.end;
   requestAnimationFrame(tick);
 }
@@ -639,8 +649,8 @@ seekInput.addEventListener('pointerdown', () => { scrubbing = true; });
 seekInput.addEventListener('input', () => seek(+seekInput.value));
 seekInput.addEventListener('change', () => { scrubbing = false; seekInput.blur(); }); // hand the arrow keys back to the editor
 
-/** Is the take in progress being recorded onto this track? (With no track named, the first audio track shows it.) */
-const recHere = (tr: Track) => !!recording && (recording.trackId ? recording.trackId === tr.id : tr === state.tracks.find(t => t.audio));
+/** Is the take in progress being recorded onto this track? */
+const recHere = (tr: Track) => recording?.trackId === tr.id;
 
 function renderTimeline() {
   const viewW = tlScroll.clientWidth - HDR_W;
@@ -662,19 +672,19 @@ function renderTimeline() {
       const name = (c.link ? '\u{1F517} ' : '') + clipName(c);
       const kind = c.type === 'shapes' ? `shapes fx-${c.effect}` : c.type;
       const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
+      const wave = c.type === 'audio' && mediaOf(c).peaks ? waveSvg(mediaOf(c).peaks!, c.in, c.dur) : '';
       return `<div class="clip ${kind}${cls}" data-clip="${c.id}"
         style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
-        <div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
-    }).join('');
+        ${wave}<div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
+    }).join('') + (recHere(tr) ? `<div class="clip rec" id="rec-clip"><svg class="wave" viewBox="0 -1 1 2" preserveAspectRatio="none"><path/></svg></div>` : '');
     html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
-      <div class="hdr">
+      <div class="hdr" data-track="${tr.id}">
         <span class="tname">${esc(tr.name)}</span>
         ${tr.audio ? (recHere(tr)
           ? `<button data-act="rec" data-track="${tr.id}" class="on" title="Stop recording (R)">${icons.stop}</button>`
           : recording ? '' : `<button data-act="rec" data-track="${tr.id}" title="Record your microphone onto this track, from the playhead (R)">${icons.mic}</button>`) : ''}
         ${tr.kind === 'media' ? `<button data-act="mute" data-track="${tr.id}" class="${tr.muted ? 'on' : ''}" title="${tr.muted ? 'Unmute' : 'Mute'}">${tr.muted ? icons.volumeOff : icons.volumeUp}</button>` : ''}
         <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.hidden ? 'Show' : 'Hide'}">${tr.hidden ? icons.visibilityOff : icons.visibility}</button>
-        <button data-act="del" data-track="${tr.id}" title="Delete track">${icons.close}</button>
       </div>
       <div class="lane" data-track="${tr.id}" style="width:${laneW}px">${clips}</div></div>`;
   }
@@ -924,10 +934,6 @@ tlInner.addEventListener('click', e => {
   if (btn.dataset.act === 'rec') { recording ? stopRecording() : startRecording(tr); return; }
   if (btn.dataset.act === 'mute') tr.muted = !tr.muted;
   if (btn.dataset.act === 'hide') tr.hidden = !tr.hidden;
-  if (btn.dataset.act === 'del') {
-    state.tracks.splice(i, 1);
-    if (!findClip(selectedId)) selectedId = null;
-  }
   changed();
 });
 
@@ -953,6 +959,13 @@ window.addEventListener('blur', closeMenu);
 tlScroll.addEventListener('scroll', closeMenu);
 
 tlInner.addEventListener('contextmenu', e => {
+  const hdr = (e.target as HTMLElement).closest<HTMLElement>('.hdr[data-track]');
+  if (hdr) { // the track's name
+    e.preventDefault();
+    const tr = state.tracks.find(t => t.id === hdr.dataset.track);
+    if (tr && !recHere(tr)) openMenu(e.clientX, e.clientY, [['Delete track', '', () => deleteTrack(tr)]]);
+    return;
+  }
   const el = (e.target as HTMLElement).closest<HTMLElement>('.clip');
   if (!el) { // empty space on a blur / highlight / solid track: offer a new clip right there
     const tr = laneTrack(e);
@@ -982,6 +995,12 @@ tlInner.addEventListener('contextmenu', e => {
   items.push([n > 1 ? `Delete ${n} clips` : 'Delete', 'Del', deleteSelected]);
   openMenu(e.clientX, e.clientY, items);
 });
+
+function deleteTrack(tr: Track) {
+  state.tracks = state.tracks.filter(t => t !== tr);
+  if (!findClip(selectedId)) selectedId = null;
+  changed();
+}
 
 /** The track whose empty lane the pointer is over. */
 function laneTrack(e: MouseEvent) {
@@ -1107,6 +1126,52 @@ function finishExport(cancelled: boolean) {
 // Recording plays the timeline from the playhead, so you can talk over what you see and hear,
 // and drops the take onto an audio track where it started.
 let micPending = false;
+/** Loudest sample in each 1/PEAK_RATE second of a decoded sound: what a clip's waveform is drawn from. */
+function peaksOf(buf: AudioBuffer) {
+  const step = buf.sampleRate / PEAK_RATE;
+  const data = Array.from({ length: buf.numberOfChannels }, (_, c) => buf.getChannelData(c));
+  const peaks: number[] = [];
+  for (let i = 0; i * step < buf.length; i++) {
+    let p = 0;
+    for (const ch of data) for (let j = Math.floor(i * step), end = Math.min(buf.length, (i + 1) * step); j < end; j++) p = Math.max(p, Math.abs(ch[j]));
+    peaks.push(Math.round(p * 100) / 100);
+  }
+  return peaks;
+}
+/** SVG path of a waveform, one unit wide per peak, mirrored about y = 0 and reaching at most +-1. */
+function wavePath(peaks: number[]) {
+  if (!peaks.length) return '';
+  const h = peaks.map(p => Math.max(0.02, Math.min(1, p) ** 0.6).toFixed(2)); // quiet speech should still be visible
+  let d = `M0 -${h[0]}`;
+  for (let i = 0; i < h.length; i++) d += `H${i + 1}V-${h[Math.min(i + 1, h.length - 1)]}`;
+  for (let i = h.length - 1; i >= 0; i--) d += `V${h[i]}H${i}`;
+  return d + 'Z';
+}
+/** The waveform of the part of a media file a clip plays, stretched to fill the clip. */
+function waveSvg(peaks: number[], from: number, dur: number) {
+  return `<svg class="wave" viewBox="${from * PEAK_RATE} -1 ${Math.max(dur * PEAK_RATE, 0.01)} 2" preserveAspectRatio="none"><path d="${wavePath(peaks)}"/></svg>`;
+}
+
+/** While recording: grow the take's clip to the playhead and add what the microphone just heard to its waveform. */
+function updateTake() {
+  const take = recording, el = $('#rec-clip');
+  if (!take || !el) return;
+  const len = Math.max(0, time - take.start);
+  take.analyser.getFloatTimeDomainData(take.scratch);
+  let p = 0;
+  for (const v of take.scratch) p = Math.max(p, Math.abs(v));
+  const bin = Math.floor(len * PEAK_RATE);
+  for (let i = take.peaks.length; i <= bin; i++) take.peaks[i] = 0; // frames can be late; leave no holes
+  take.peaks[bin] = Math.max(take.peaks[bin], Math.round(p * 100) / 100);
+  el.style.left = take.start * pps + 'px';
+  el.style.width = len * pps + 'px';
+  if (performance.now() - take.drawn < 80) return; // redrawing the whole wave every frame would be wasteful
+  take.drawn = performance.now();
+  const svg = el.querySelector('svg')!;
+  svg.setAttribute('viewBox', `0 -1 ${Math.max(len * PEAK_RATE, 0.01)} 2`);
+  svg.querySelector('path')!.setAttribute('d', wavePath(take.peaks));
+}
+
 async function startRecording(onto?: Track) {
   if (recording || micPending || exporting) return;
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { toast("This browser can't record audio"); return; }
@@ -1119,13 +1184,23 @@ async function startRecording(onto?: Track) {
     return;
   } finally { micPending = false; }
   ensureAudio();
+  if (!onto || !state.tracks.includes(onto)) { // no track named (the R key): the first audio track, or a new one
+    onto = state.tracks.find(t => t.audio);
+    if (!onto) { onto = addTrack('media', true); changed(); }
+  }
+  // listen in on the microphone (without playing it back) so the take's waveform can be drawn as it grows
+  const mic = actx.createMediaStreamSource(stream);
+  const analyser = actx.createAnalyser();
+  analyser.fftSize = 2048;
+  mic.connect(analyser);
   const rec = new MediaRecorder(stream);
   const chunks: Blob[] = [];
-  const take: Take = { rec, start: time, trackId: onto?.id };
+  const take: Take = { rec, start: time, trackId: onto.id, analyser, scratch: new Float32Array(analyser.fftSize), peaks: [], drawn: 0 };
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   rec.onstart = () => { take.start = time; }; // the microphone opens a moment after it is asked to
   rec.onstop = async () => {
     stream.getTracks().forEach(t => t.stop());
+    mic.disconnect();
     try { await saveTake(); } finally {
       // the playhead ran on while the recorder was shutting down; bring it back to the end of the timeline
       if (!playing && time > projectEnd()) seek(projectEnd());
@@ -1134,15 +1209,17 @@ async function startRecording(onto?: Track) {
   const saveTake = async () => {
     const n = [...media.values()].filter(m => m.name.startsWith('Recording ')).length + 1;
     const blob = new Blob(chunks, { type: rec.mimeType });
-    let file: File;
+    let file: File, peaks = take.peaks;
     try {
       // What MediaRecorder writes has no length or seek index, which makes trimming and scrubbing
       // unreliable, so the take is kept as a plain WAV instead.
-      file = new File([encodeWav(await actx.decodeAudioData(await blob.arrayBuffer()))], `Recording ${n}.wav`, { type: 'audio/wav' });
+      const sound = await actx.decodeAudioData(await blob.arrayBuffer());
+      file = new File([encodeWav(sound)], `Recording ${n}.wav`, { type: 'audio/wav' });
+      peaks = peaksOf(sound);
     } catch {
       file = new File([blob], `Recording ${n}.webm`, { type: blob.type || 'audio/webm' });
     }
-    const [m] = await importFiles([file]);
+    const [m] = await importFiles([file], peaks);
     if (!m) return;
     if (m.duration < MIN_DUR) { toast('That recording was too short to keep'); return; }
     const probe: Clip = { id: '', type: 'audio', mediaId: m.id, start: take.start, dur: m.duration, in: 0, volume: 1 };
@@ -1221,7 +1298,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (k === ' ') { e.preventDefault(); playing ? pause() : play(); }
-  else if (k === 'r') recording ? stopRecording() : startRecording(state.tracks.find(t => t.audio));
+  else if (k === 'r') recording ? stopRecording() : startRecording();
   else if (k === 's') splitAtPlayhead();
   else if (k === 'b') addShapes('blur');
   else if (k === 'h') addShapes('highlight');

@@ -71,4 +71,6 @@ export interface Media {
   width: number;
   height: number;
   img?: HTMLImageElement;
+  /** Audio only: loudest sample (0..1) in each 1/50 s, for drawing the waveform. */
+  peaks?: number[];
 }

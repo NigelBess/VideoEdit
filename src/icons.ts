@@ -1,6 +1,5 @@
 // Google's Material Symbols, bundled as inline SVG so the page needs no icon font or network request.
 import add from '@material-symbols/svg-400/outlined/add.svg';
-import close from '@material-symbols/svg-400/outlined/close.svg';
 import mic from '@material-symbols/svg-400/outlined/mic-fill.svg';
 import pause from '@material-symbols/svg-400/outlined/pause-fill.svg';
 import play from '@material-symbols/svg-400/outlined/play_arrow-fill.svg';
@@ -10,4 +9,4 @@ import visibilityOff from '@material-symbols/svg-400/outlined/visibility_off.svg
 import volumeOff from '@material-symbols/svg-400/outlined/volume_off.svg';
 import volumeUp from '@material-symbols/svg-400/outlined/volume_up.svg';
 
-export const icons = { add, close, mic, pause, play, stop, visibility, visibilityOff, volumeOff, volumeUp };
+export const icons = { add, mic, pause, play, stop, visibility, visibilityOff, volumeOff, volumeUp };
