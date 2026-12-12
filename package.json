@@ -3,13 +3,14 @@
   "version": "0.2.0",
   "private": true,
   "scripts": {
-    "build": "esbuild src/app.ts --bundle --format=iife --target=es2020 --sourcemap --outfile=dist/app.js",
+    "build": "esbuild src/app.ts --bundle --format=iife --target=es2020 --sourcemap --loader:.svg=text --outfile=dist/app.js",
     "watch": "npm run build -- --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p infra",
     "site": "npm run build && node infra/collect-site.mjs",
     "deploy": "npm run site && cd infra && cdk deploy"
   },
   "devDependencies": {
+    "@material-symbols/svg-400": "^0.51.0",
     "@types/node": "^22.20.8",
     "aws-cdk": "^2.1150.0",
     "aws-cdk-lib": "^2.279.0",

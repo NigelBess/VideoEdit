@@ -1,3 +1,4 @@
+import { icons } from './icons';
 import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
 import { version } from '../package.json';
 import type { AVClip, Clip, EffectKind, Media, MediaClip, Shape, ShapeKind, ShapesClip, Track } from './types';
@@ -14,6 +15,7 @@ const fmt = (t: number) => {
 };
 
 const FPS = 30;
+const HDR_W = 160; // width of the track-name column; matches .hdr in style.css
 const MIN_DUR = 0.1;
 const EPS = 1e-6;
 
@@ -39,7 +41,8 @@ const extraSel = new Set<string>();        // further clips added with Shift+cli
 let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
 let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
 let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
-let recording: { rec: MediaRecorder; start: number } | null = null; // microphone take in progress
+interface Take { rec: MediaRecorder; start: number; trackId?: string }
+let recording: Take | null = null; // microphone take in progress
 
 const timed = (c: Clip): c is AVClip => c.type === 'video' || c.type === 'audio';
 const mediaOf = (c: MediaClip) => media.get(c.mediaId)!;
@@ -119,6 +122,10 @@ async function newProject() {
 
 /** Bring a saved project up to the current model: "fx" tracks of single-rectangle blur clips became shapes tracks. */
 function migrateTracks(tracks: any[]): Track[] {
+  const out: Track[] = [];
+  const freeName = (label: string) => { // first "Blur 1", "Blur 2", ... that no track has
+    for (let n = 1; ; n++) if (![...tracks, ...out].some(t => t.name === `${label} ${n}`)) return `${label} ${n}`;
+  };
   for (const tr of tracks) {
     if (tr.kind === 'fx') tr.kind = 'shapes';
     tr.clips = (tr.clips || []).map((c: any) => {
@@ -126,8 +133,19 @@ function migrateTracks(tracks: any[]): Track[] {
       const { rect, ...rest } = c;
       return { ...rest, type: 'shapes', effect: 'blur', shapes: [{ id: newId('s'), kind: 'rect', ...rect }] };
     });
+    if (tr.kind === 'media' && tr.audio === undefined && /^Audio /.test(tr.name)) tr.audio = true;
+    if (tr.kind !== 'shapes' || tr.effect) { out.push(tr); continue; }
+    // Shapes tracks used to hold any mix of effects; now each track is one effect, so a mixed track
+    // becomes one track per effect and an empty one goes away.
+    const kinds = [...new Set<EffectKind>(tr.clips.map((c: ShapesClip) => c.effect))].filter(k => k in EFFECTS);
+    kinds.forEach((effect, i) => out.push({
+      ...tr, effect,
+      id: i ? newId('t') : tr.id,
+      name: kinds.length > 1 || /^Shapes /.test(tr.name) ? freeName(EFFECTS[effect].label) : tr.name,
+      clips: tr.clips.filter((c: ShapesClip) => c.effect === effect),
+    }));
   }
-  return tracks;
+  return out;
 }
 
 // ---------------------------------------------------------------- undo
@@ -267,10 +285,16 @@ function renderBin() {
 }
 
 // ---------------------------------------------------------------- edit operations
-function addTrack(kind: Track['kind'], audio = false): Track {
-  const label = kind === 'shapes' ? 'Shapes ' : audio ? 'Audio ' : 'Video ';
+function addTrack(kind: 'media', audio?: boolean): Track;
+function addTrack(kind: 'shapes', effect: EffectKind): Track;
+function addTrack(kind: Track['kind'], opt?: boolean | EffectKind): Track {
+  const effect = kind === 'shapes' ? opt as EffectKind : undefined;
+  const audio = opt === true;
+  const label = (effect ? EFFECTS[effect].label : audio ? 'Audio' : 'Video') + ' ';
   const n = state.tracks.filter(t => t.name.startsWith(label)).length + 1;
   const track: Track = { id: newId('t'), kind, name: label + n, muted: false, hidden: false, clips: [] };
+  if (effect) track.effect = effect;
+  if (audio) track.audio = true;
   // shapes tracks stay on top; a new video track goes above the existing video tracks; audio goes to the bottom
   const at = kind === 'shapes' ? 0 : audio ? state.tracks.length : state.tracks.filter(t => t.kind === 'shapes').length;
   state.tracks.splice(at, 0, track);
@@ -300,11 +324,16 @@ function addClip(m: Media, track?: Track, t?: number) {
 }
 
 /** Add a blur / highlight / solid clip at the playhead, holding one shape to start with. */
-function addShapes(effect: EffectKind) {
+/**
+ * Add a blur / highlight / solid clip holding one shape. By default it goes at the playhead on a
+ * track of that effect with room for it (a new one if there is none); or name the track and time.
+ */
+function addShapes(effect: EffectKind, track?: Track, at = time) {
   drawKind = EFFECTS[effect].firstShape;
   const shape = newShape(newId('s'), drawKind, W, H);
-  const c = newShapesClip(newId('c'), effect, time, shape);
-  const track = state.tracks.find(tr => tr.kind === 'shapes' && !overlaps(tr, c, c.start)) || addTrack('shapes');
+  const c = newShapesClip(newId('c'), effect, Math.max(0, at), shape);
+  if (track) c.start = resolve(track, c, c.start);
+  else track = state.tracks.find(tr => tr.effect === effect && !overlaps(tr, c, c.start)) || addTrack('shapes', effect);
   track.clips.push(c);
   selectedId = c.id;
   selectedShapeId = shape.id;
@@ -426,7 +455,7 @@ function pause() {
 
 function setPlayIcon() {
   const btn = $('#btn-play');
-  btn.classList.toggle('playing', playing);
+  btn.innerHTML = playing ? icons.pause : icons.play;
   btn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
 }
 
@@ -610,8 +639,11 @@ seekInput.addEventListener('pointerdown', () => { scrubbing = true; });
 seekInput.addEventListener('input', () => seek(+seekInput.value));
 seekInput.addEventListener('change', () => { scrubbing = false; seekInput.blur(); }); // hand the arrow keys back to the editor
 
+/** Is the take in progress being recorded onto this track? (With no track named, the first audio track shows it.) */
+const recHere = (tr: Track) => !!recording && (recording.trackId ? recording.trackId === tr.id : tr === state.tracks.find(t => t.audio));
+
 function renderTimeline() {
-  const viewW = tlScroll.clientWidth - 130;
+  const viewW = tlScroll.clientWidth - HDR_W;
   const lenSec = Math.max(projectEnd() + 10, viewW / pps);
   const laneW = Math.ceil(lenSec * pps);
 
@@ -637,12 +669,16 @@ function renderTimeline() {
     html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
       <div class="hdr">
         <span class="tname">${esc(tr.name)}</span>
-        ${tr.kind === 'media' ? `<button data-act="mute" data-track="${tr.id}" class="${tr.muted ? 'on' : ''}" title="Mute audio">M</button>` : ''}
-        <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.kind === 'shapes' ? 'Disable' : 'Hide'}">H</button>
-        <button data-act="del" data-track="${tr.id}" title="Delete track">&times;</button>
+        ${tr.audio ? (recHere(tr)
+          ? `<button data-act="rec" data-track="${tr.id}" class="on" title="Stop recording (R)">${icons.stop}</button>`
+          : recording ? '' : `<button data-act="rec" data-track="${tr.id}" title="Record your microphone onto this track, from the playhead (R)">${icons.mic}</button>`) : ''}
+        ${tr.kind === 'media' ? `<button data-act="mute" data-track="${tr.id}" class="${tr.muted ? 'on' : ''}" title="${tr.muted ? 'Unmute' : 'Mute'}">${tr.muted ? icons.volumeOff : icons.volumeUp}</button>` : ''}
+        <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.hidden ? 'Show' : 'Hide'}">${tr.hidden ? icons.visibilityOff : icons.visibility}</button>
+        <button data-act="del" data-track="${tr.id}" title="Delete track">${icons.close}</button>
       </div>
       <div class="lane" data-track="${tr.id}" style="width:${laneW}px">${clips}</div></div>`;
   }
+  html += `<div class="row add-row"><div class="hdr"><button id="btn-add-track" title="Add a track">${icons.add}</button></div><div class="lane" style="width:${laneW}px"></div></div>`;
   tlInner.innerHTML = html + '<div id="playhead"></div>';
   updatePlayhead();
 }
@@ -650,7 +686,7 @@ function renderTimeline() {
 function updatePlayhead() {
   const ph = $('#playhead');
   if (!ph) return;
-  const x = 130 + time * pps;
+  const x = HDR_W + time * pps;
   ph.style.left = x + 'px';
   $('#ph-knob').style.left = time * pps + 'px';
   const end = projectEnd();
@@ -663,7 +699,7 @@ function updatePlayhead() {
   overlay.classList.toggle('inactive', !(sel && isActive(sel.clip)));
   if (playing) { // keep the playhead in view
     const right = tlScroll.scrollLeft + tlScroll.clientWidth;
-    if (x > right - 20 || x < tlScroll.scrollLeft + 130) tlScroll.scrollLeft = x - 180;
+    if (x > right - 20 || x < tlScroll.scrollLeft + HDR_W) tlScroll.scrollLeft = x - 180;
   }
 }
 
@@ -824,7 +860,7 @@ function startMove(e: PointerEvent, id: string) {
     const over = lane && state.tracks.find(t => t.id === lane.dataset.track);
     const mates = linkMates(c);
     const group = new Set([c, ...mates.map(m => m.clip)]);
-    const target = over && over.kind === track.kind && !mates.some(m => m.track === over) ? over : track;
+    const target = over && over.kind === track.kind && over.effect === track.effect && !mates.some(m => m.track === over) ? over : track;
     const moveTo = (dest: Track) => {
       if (dest === track) return;
       track.clips.splice(track.clips.indexOf(c), 1);
@@ -878,11 +914,14 @@ function startTrim(id: string, side: 'l' | 'r') {
 }
 
 tlInner.addEventListener('click', e => {
+  const add = (e.target as HTMLElement).closest<HTMLElement>('#btn-add-track');
+  if (add) { addTrackMenu(add); return; }
   const btn = (e.target as HTMLElement).closest<HTMLElement>('button[data-act]');
   if (!btn) return;
   const i = state.tracks.findIndex(t => t.id === btn.dataset.track);
   const tr = state.tracks[i];
   if (!tr) return;
+  if (btn.dataset.act === 'rec') { recording ? stopRecording() : startRecording(tr); return; }
   if (btn.dataset.act === 'mute') tr.muted = !tr.muted;
   if (btn.dataset.act === 'hide') tr.hidden = !tr.hidden;
   if (btn.dataset.act === 'del') {
@@ -894,7 +933,7 @@ tlInner.addEventListener('click', e => {
 
 // Right-clicking a clip offers what can be done to it right now, and nothing else.
 // Each entry shows its keyboard shortcut, which is how shortcuts get discovered.
-type MenuItem = [label: string, key: string, run: () => void];
+type MenuItem = [label: string, key: string, run: () => void]; // key: '' when there is no shortcut
 const menu = $('#menu');
 function openMenu(x: number, y: number, items: MenuItem[]) {
   menu.innerHTML = '';
@@ -915,7 +954,20 @@ tlScroll.addEventListener('scroll', closeMenu);
 
 tlInner.addEventListener('contextmenu', e => {
   const el = (e.target as HTMLElement).closest<HTMLElement>('.clip');
-  if (!el) return;
+  if (!el) { // empty space on a blur / highlight / solid track: offer a new clip right there
+    const tr = laneTrack(e);
+    if (tr?.audio && !recording) {
+      e.preventDefault();
+      const from = Math.max(0, pointerTime(e));
+      openMenu(e.clientX, e.clientY, [['Record from here', 'R', () => { seek(from); startRecording(tr); }]]);
+      return;
+    }
+    if (!tr?.effect) return;
+    e.preventDefault();
+    const fx = tr.effect, at = pointerTime(e);
+    openMenu(e.clientX, e.clientY, [[`Add ${EFFECTS[fx].label.toLowerCase()} here`, 'double-click', () => addShapes(fx, tr, at)]]);
+    return;
+  }
   e.preventDefault();
   const id = el.dataset.clip!;
   if (!selectedIds().includes(id)) select(id); // right-clicking outside the selection acts on that clip alone
@@ -930,6 +982,30 @@ tlInner.addEventListener('contextmenu', e => {
   items.push([n > 1 ? `Delete ${n} clips` : 'Delete', 'Del', deleteSelected]);
   openMenu(e.clientX, e.clientY, items);
 });
+
+/** The track whose empty lane the pointer is over. */
+function laneTrack(e: MouseEvent) {
+  const target = e.target as HTMLElement;
+  if (target.closest('.clip')) return undefined;
+  const lane = target.closest<HTMLElement>('.lane[data-track]');
+  return lane ? state.tracks.find(t => t.id === lane.dataset.track) : undefined;
+}
+tlInner.addEventListener('dblclick', e => {
+  const tr = laneTrack(e);
+  if (tr?.effect) addShapes(tr.effect, tr, pointerTime(e));
+});
+
+// The + under the track names asks what kind of track to add. An effect track starts with a clip
+// at the playhead, so there is something to see and drag straight away.
+function addTrackMenu(btn: HTMLElement) {
+  const r = btn.getBoundingClientRect();
+  const fx = (effect: EffectKind, key: string): MenuItem => [`${EFFECTS[effect].label} track`, key, () => addShapes(effect, addTrack('shapes', effect))];
+  openMenu(r.left, r.bottom + 2, [
+    ['Video track', '', () => { addTrack('media'); changed(); }],
+    ['Audio track', '', () => { addTrack('media', true); changed(); }],
+    fx('blur', 'B'), fx('highlight', 'H'), fx('solid', ''),
+  ]);
+}
 
 function setZoom(v: number) {
   zoomInput.value = String(v);
@@ -1031,7 +1107,7 @@ function finishExport(cancelled: boolean) {
 // Recording plays the timeline from the playhead, so you can talk over what you see and hear,
 // and drops the take onto an audio track where it started.
 let micPending = false;
-async function startRecording() {
+async function startRecording(onto?: Track) {
   if (recording || micPending || exporting) return;
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { toast("This browser can't record audio"); return; }
   micPending = true;
@@ -1045,7 +1121,7 @@ async function startRecording() {
   ensureAudio();
   const rec = new MediaRecorder(stream);
   const chunks: Blob[] = [];
-  const take = { rec, start: time };
+  const take: Take = { rec, start: time, trackId: onto?.id };
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   rec.onstart = () => { take.start = time; }; // the microphone opens a moment after it is asked to
   rec.onstop = async () => {
@@ -1070,25 +1146,22 @@ async function startRecording() {
     if (!m) return;
     if (m.duration < MIN_DUR) { toast('That recording was too short to keep'); return; }
     const probe: Clip = { id: '', type: 'audio', mediaId: m.id, start: take.start, dur: m.duration, in: 0, volume: 1 };
-    const track = [...state.tracks].reverse().find(tr => tr.kind === 'media' && tr.name.startsWith('Audio') && !overlaps(tr, probe, probe.start))
-      || addTrack('media', true);
+    // the track it was recorded on if the take fits there, otherwise any audio track with room
+    const fits = (tr: Track) => !!tr.audio && !overlaps(tr, probe, probe.start);
+    const track = state.tracks.filter(tr => tr.id === take.trackId).find(fits) || state.tracks.find(fits) || addTrack('media', true);
     addClip(m, track, take.start);
   };
   rec.start();
   recording = take;
-  const btn = $('#btn-record');
-  btn.textContent = 'Stop recording';
-  btn.classList.add('on');
+  renderTimeline(); // the track's microphone button becomes a stop button
   play();
 }
 function stopRecording() {
   const take = recording;
   if (!take) return;
   recording = null;
-  const btn = $('#btn-record');
-  btn.textContent = 'Record';
-  btn.classList.remove('on');
   pause();
+  renderTimeline();
   take.rec.stop();
 }
 
@@ -1134,13 +1207,8 @@ $('#btn-redo').onclick = () => restore(hIndex + 1);
 $('#btn-export').onclick = exportVideo;
 $('#btn-cancel-export').onclick = () => finishExport(true);
 $('#btn-play').onclick = () => (playing ? pause() : play());
-$('#btn-record').onclick = () => (recording ? stopRecording() : startRecording());
 $('#btn-split').onclick = splitAtPlayhead;
 $('#btn-delete').onclick = deleteSelected;
-$('#btn-blur').onclick = () => addShapes('blur');
-$('#btn-highlight').onclick = () => addShapes('highlight');
-$('#btn-solid').onclick = () => addShapes('solid');
-$('#btn-track').onclick = () => { addTrack('media'); changed(); };
 
 document.addEventListener('keydown', e => {
   if (exporting || !exportModal.hidden) return;
@@ -1153,7 +1221,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (k === ' ') { e.preventDefault(); playing ? pause() : play(); }
-  else if (k === 'r') recording ? stopRecording() : startRecording();
+  else if (k === 'r') recording ? stopRecording() : startRecording(state.tracks.find(t => t.audio));
   else if (k === 's') splitAtPlayhead();
   else if (k === 'b') addShapes('blur');
   else if (k === 'h') addShapes('highlight');
@@ -1167,6 +1235,7 @@ document.addEventListener('keydown', e => {
 });
 
 $('#version').textContent = 'v' + version;
+setPlayIcon();
 
 // ---------------------------------------------------------------- boot
 (async function boot() {
@@ -1184,8 +1253,6 @@ $('#version').textContent = 'v' + version;
     sizeLocked = !!saved.sizeLocked;
     time = saved.time || 0;
   } else {
-    addTrack('shapes');
-    addTrack('media');
     addTrack('media');
   }
   zoomInput.value = saved?.zoom ?? 60;

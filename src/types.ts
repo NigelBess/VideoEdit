@@ -51,6 +51,10 @@ export type Clip = MediaClip | ShapesClip;
 export interface Track {
   id: string;
   kind: 'media' | 'shapes';
+  /** Shapes tracks only: the one effect every clip on the track applies. */
+  effect?: EffectKind;
+  /** Media tracks only: an audio track, which is where microphone recordings go. */
+  audio?: boolean;
   name: string;
   muted: boolean;
   hidden: boolean;

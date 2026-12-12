@@ -37,10 +37,7 @@
       <div id="overlay"></div>
     </div>
     <div id="player">
-      <button id="btn-play" title="Play / pause (Space)" aria-label="Play">
-        <svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
-        <svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>
-      </button>
+      <button id="btn-play" title="Play / pause (Space)" aria-label="Play"></button>
       <span id="time">0:00.00 / 0:00.00</span>
       <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="Seek" title="Seek (&larr; &rarr; step one frame, Home / End jump)">
     </div>
@@ -49,15 +46,8 @@
 </main>
 
 <div id="transport">
-  <button id="btn-record" title="Record your microphone from the playhead while the timeline plays (R)">Record</button>
-  <span class="sep"></span>
   <button id="btn-split" title="Split at playhead (S)">Split</button>
   <button id="btn-delete" title="Delete selected clip (Del)">Delete</button>
-  <span class="sep"></span>
-  <button id="btn-blur" title="Add shapes that blur what they cover, at the playhead (B)">+ Blur</button>
-  <button id="btn-highlight" title="Add shapes that stay untouched while everything around them is darkened, at the playhead (H)">+ Highlight</button>
-  <button id="btn-solid" title="Add solid colour shapes at the playhead">+ Solid</button>
-  <button id="btn-track">+ Video track</button>
   <span class="spacer"></span>
   <label class="inline" title="Zoom the timeline (Ctrl+wheel)">Zoom <input id="zoom" type="range" min="0" max="100" value="60"></label>
 </div>
