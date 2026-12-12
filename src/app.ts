@@ -198,6 +198,7 @@ function migrateTracks(tracks: any[]): Track[] {
   for (const tr of tracks) {
     if (tr.kind === 'fx') tr.kind = 'shapes';
     tr.clips = (tr.clips || []).map((c: any) => {
+      if (c.type === 'shapes' && c.effect in EFFECTS) return { ...EFFECTS[c.effect as EffectKind].defaults(), ...c }; // settings added since it was saved
       if (c.type !== 'blur') return c;
       const { rect, ...rest } = c;
       return { ...rest, type: 'shapes', effect: 'blur', shapes: [{ id: newId('s'), kind: 'rect', ...rect }] };
@@ -425,6 +426,9 @@ function splitAtPlayhead() {
   for (const { clip: c, track } of targets) {
     const left = time - c.start;
     const right: Clip = JSON.parse(JSON.stringify(c));
+    if (c.type === 'shapes' && c.effect === 'highlight' && right.type === 'shapes' && right.effect === 'highlight') {
+      c.fadeOut = 0; right.fadeIn = 0; // the cut itself shouldn't flicker
+    }
     right.id = newId('c');
     right.start = time;
     right.dur = c.dur - left;
@@ -589,7 +593,7 @@ function draw() {
   for (let i = state.tracks.length - 1; i >= 0; i--) {
     const tr = state.tracks[i];
     if (tr.kind !== 'shapes' || tr.hidden) continue;
-    for (const c of tr.clips) if (c.type === 'shapes' && c.shapes.length && isActive(c)) effectOf(c).draw(surface, c);
+    for (const c of tr.clips) if (c.type === 'shapes' && c.shapes.length && isActive(c)) effectOf(c).draw(surface, c, time - c.start);
   }
 }
 
@@ -716,6 +720,14 @@ seekInput.addEventListener('change', () => { scrubbing = false; seekInput.blur()
 /** Is the take in progress being recorded onto this track? */
 const recHere = (tr: Track) => recording?.trackId === tr.id;
 
+/** A highlight clip's fades, drawn on the clip: a ramp at each end and a dot on each to drag. */
+function fadeMarks(c: { dur: number; fadeIn: number; fadeOut: number }) {
+  const fi = Math.min(c.fadeIn, c.dur) * pps, fo = Math.min(c.fadeOut, c.dur) * pps;
+  return `<div class="ramp in" style="width:${fi}px"></div><div class="ramp out" style="width:${fo}px"></div>
+    <i class="fade in" style="left:${fi}px" title="Fade in ${c.fadeIn.toFixed(2)}s: drag to change"></i>
+    <i class="fade out" style="right:${fo}px" title="Fade out ${c.fadeOut.toFixed(2)}s: drag to change"></i>`;
+}
+
 function renderTimeline() {
   const viewW = tlScroll.clientWidth - HDR_W;
   const lenSec = Math.max(projectEnd() + 10, viewW / pps);
@@ -737,9 +749,10 @@ function renderTimeline() {
       const kind = c.type === 'shapes' ? `shapes fx-${c.effect}` : c.type;
       const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
       const wave = c.type === 'audio' && mediaOf(c).peaks ? waveSvg(mediaOf(c).peaks!, c.in, c.dur) : '';
+      const fades = c.type === 'shapes' && c.effect === 'highlight' ? fadeMarks(c) : '';
       return `<div class="clip ${kind}${cls}" data-clip="${c.id}"
         style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
-        ${wave}<div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
+        ${wave}${fades}<div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
     }).join('') + (recHere(tr) ? `<div class="clip rec" id="rec-clip"><svg class="wave" viewBox="0 -1 1 2" preserveAspectRatio="none"><path/></svg></div>` : '');
     html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
       <div class="hdr" data-track="${tr.id}">
@@ -910,10 +923,12 @@ tlInner.addEventListener('pointerdown', e => {
   } else if (clipEl) {
     e.preventDefault();
     const id = clipEl.dataset.clip!;
+    const fade = target.closest('.fade');
     const handle = target.closest('.h');
     const side = handle && (handle.classList.contains('l') ? 'l' : 'r');
     select(id, e.shiftKey);
-    if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
+    if (fade) startFade(id, fade.classList.contains('in') ? 'fadeIn' : 'fadeOut');
+    else if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
   } else if (target.closest('.lane')) {
     e.preventDefault();
     if (!target.closest('.ruler')) select(null);
@@ -958,6 +973,21 @@ function startMove(e: PointerEvent, id: string) {
     }
     renderTimeline();
   }, () => { if (moved) { commit(); renderInspector(); } });
+}
+
+/** Drag a fade dot along a highlight clip to set how long the fade at that end lasts. */
+function startFade(id: string, which: 'fadeIn' | 'fadeOut') {
+  const c = findClip(id)!.clip;
+  if (c.type !== 'shapes' || c.effect !== 'highlight') return;
+  let dirty = false;
+  drag(ev => {
+    const t = which === 'fadeIn' ? pointerTime(ev) - c.start : c.start + c.dur - pointerTime(ev);
+    const room = c.dur - (which === 'fadeIn' ? c.fadeOut : c.fadeIn); // the two fades can meet but not cross
+    const v = clamp(t, 0, Math.max(0, room));
+    c[which] = v < 4 / pps ? 0 : Math.round(v * 100) / 100; // letting go near the edge means no fade
+    dirty = true;
+    renderTimeline();
+  }, () => { if (dirty) { commit(); renderInspector(); } });
 }
 
 function startTrim(id: string, side: 'l' | 'r') {

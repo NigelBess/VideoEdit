@@ -30,7 +30,8 @@ export interface ShapeEffect<C extends ShapesClip = ShapesClip> {
   readonly controls: readonly Control<C>[];
   defaults(): Params<C>;
   /** Apply the effect to whatever is already on the surface. */
-  draw(surface: Surface, clip: C): void;
+  /** `at` is how far into the clip the frame being drawn is, in seconds. */
+  draw(surface: Surface, clip: C, at: number): void;
 }
 
 // ---------------------------------------------------------------- geometry
@@ -97,6 +98,12 @@ const blur: ShapeEffect<BlurClip> = {
 };
 
 // ---------------------------------------------------------------- highlight
+/** How much of a clip's effect shows (0..1) `at` seconds in: it eases in over fadeIn and out over fadeOut. */
+export function fadeLevel(c: { dur: number; fadeIn: number; fadeOut: number }, at: number) {
+  const k = Math.max(0, Math.min(1, c.fadeIn > 0 ? at / c.fadeIn : 1, c.fadeOut > 0 ? (c.dur - at) / c.fadeOut : 1));
+  return k * k * (3 - 2 * k); // smoothstep: no visible jolt where the fade starts or ends
+}
+
 const mask = document.createElement('canvas');
 const mctx = mask.getContext('2d')!;
 const FAR = 20000; // further than any canvas is wide
@@ -108,9 +115,13 @@ const highlight: ShapeEffect<HighlightClip> = {
   controls: [
     { field: 'dim', label: 'Darken surroundings', type: 'range', min: 0.05, max: 0.9, step: 0.01 },
     { field: 'feather', label: 'Feather', type: 'range', min: 0, max: 300 },
+    { field: 'fadeIn', label: 'Fade in (s)', type: 'range', min: 0, max: 3, step: 0.05 },
+    { field: 'fadeOut', label: 'Fade out (s)', type: 'range', min: 0, max: 3, step: 0.05 },
   ],
-  defaults: () => ({ effect: 'highlight', dim: 0.45, feather: 120 }),
-  draw({ ctx, W, H }, c) {
+  defaults: () => ({ effect: 'highlight', dim: 0.45, feather: 120, fadeIn: 0.3, fadeOut: 0.3 }),
+  draw({ ctx, W, H }, c, at) {
+    const dim = c.dim * fadeLevel(c, at);
+    if (dim <= 0) return;
     // The mask is a sheet of translucent black with the shapes punched out of it. Each shape is
     // grown by the feather width before it is blurred, so the fade lies outside the shape and what
     // the shape covers stays untouched. Punching the shapes out one path at a time is what unions them.
@@ -123,7 +134,7 @@ const highlight: ShapeEffect<HighlightClip> = {
     mctx.setTransform(1, 0, 0, 1, 0, 0);
     mctx.globalCompositeOperation = 'source-over';
     mctx.clearRect(0, 0, mw, mh);
-    mctx.fillStyle = `rgba(0,0,0,${c.dim})`;
+    mctx.fillStyle = `rgba(0,0,0,${dim})`;
     mctx.fillRect(0, 0, mw, mh);
     mctx.globalCompositeOperation = 'destination-out';
     mctx.fillStyle = '#000';

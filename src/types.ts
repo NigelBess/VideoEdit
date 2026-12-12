@@ -39,7 +39,14 @@ export interface ShapesClipBase extends ClipBase {
 /** Blurs what is inside the shapes. */
 export interface BlurClip extends ShapesClipBase { effect: 'blur'; strength: number }
 /** Darkens everything outside the shapes; the shapes union into untouched islands. */
-export interface HighlightClip extends ShapesClipBase { effect: 'highlight'; dim: number; feather: number }
+export interface HighlightClip extends ShapesClipBase {
+  effect: 'highlight';
+  dim: number;
+  feather: number;
+  /** Seconds the darkening takes to come in at the start of the clip, and to go at the end. */
+  fadeIn: number;
+  fadeOut: number;
+}
 /** Fills the shapes with a colour. */
 export interface SolidClip extends ShapesClipBase { effect: 'solid'; color: string; opacity: number }
 export type ShapesClip = BlurClip | HighlightClip | SolidClip;

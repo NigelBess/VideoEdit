@@ -196,3 +196,13 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 .clip .label { position: relative; }
 .clip.rec { background: #b3392f; pointer-events: none; }
 #toast.info { background: #2a2c33; border: 1px solid #3b3e48; }
+/* fades on a highlight clip: the shaded corner is where the effect is still coming in or going out */
+.clip .ramp { position: absolute; top: 0; bottom: 0; background: rgba(0,0,0,.4); pointer-events: none; }
+.clip .ramp.in { left: 0; clip-path: polygon(0 0, 100% 0, 0 100%); }
+.clip .ramp.out { right: 0; clip-path: polygon(0 0, 100% 0, 100% 100%); }
+.clip .fade {
+  position: absolute; top: 0; width: 10px; height: 10px; z-index: 1; cursor: ew-resize;
+  background: #fff; border: 1px solid rgba(0,0,0,.6); border-radius: 50%;
+}
+.clip .fade.in { margin-left: -5px; }
+.clip .fade.out { margin-right: -5px; }
