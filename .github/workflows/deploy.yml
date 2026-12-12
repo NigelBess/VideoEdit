@@ -1,0 +1,47 @@
+name: Deploy
+
+# Every push to master is checked and, if the checks pass, deployed to AWS.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one instead of colliding with it.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  id-token: write # lets the job sign in to AWS without stored keys
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build site
+        run: npm run site
+
+      # The role only trusts this repository's master branch. See README, "Deploying".
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::076548329375:role/github-deploy-videoedit
+          aws-region: us-east-2
+
+      - name: Deploy
+        working-directory: infra
+        run: npx cdk deploy --require-approval never
