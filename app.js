@@ -1,0 +1,968 @@
+'use strict';
+
+// ---------------------------------------------------------------- basics
+const $ = s => document.querySelector(s);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const newId = p => p + Math.random().toString(36).slice(2, 10);
+const fmt = t => {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
+};
+
+const FPS = 30;
+const MIN_DUR = 0.1;
+const EPS = 1e-6;
+
+const canvas = $('#canvas');
+const ctx = canvas.getContext('2d');
+const tmpCanvas = document.createElement('canvas');
+const tmpCtx = tmpCanvas.getContext('2d');
+const stage = $('#stage'), overlay = $('#overlay'), blurBox = $('#blur-box');
+const tlScroll = $('#tl-scroll'), tlInner = $('#tl-inner');
+const inspector = $('#inspector');
+
+// ---------------------------------------------------------------- state
+// media: imported source files. state.tracks: the edit (this is what undo snapshots).
+// Track: {id, kind:'media'|'fx', name, muted, hidden, clips:[]}   (index 0 = top layer)
+// Clip:  {id, type:'video'|'audio'|'image'|'blur', start, dur,
+//         mediaId, in, volume,            // media clips ("in" = offset into the source)
+//         noAudio,                        // video clip whose audio was detached into its own clip
+//         link,                           // clips sharing a link id are merged: they move/split/delete together
+//         rect:{x,y,w,h}, strength}       // blur clips (rect is normalized 0..1)
+const media = new Map();
+const state = { tracks: [] };
+let W = 1920, H = 1080, sizeLocked = false;
+let time = 0, playing = false, playT0 = 0, playWall0 = 0;
+let pps = 60;               // timeline zoom: pixels per second
+let selectedId = null;       // primary selection (inspector, blur box)
+const extraSel = new Set();  // further clips added with Shift+click
+let exporting = null;
+
+const timed = c => c.type === 'video' || c.type === 'audio';
+const allClips = () => state.tracks.flatMap(track => track.clips.map(clip => ({ clip, track })));
+const findClip = id => allClips().find(f => f.clip.id === id);
+const projectEnd = () => Math.max(0, ...allClips().map(f => f.clip.start + f.clip.dur));
+const isActive = c => time >= c.start && time < c.start + c.dur;
+const selectedIds = () => [...new Set([selectedId, ...extraSel])].filter(id => id && findClip(id));
+const linkMates = c => (c.link ? allClips().filter(f => f.clip.link === c.link && f.clip !== c) : []);
+function normalizeLinks() { // a link held by a single clip means nothing
+  const count = {};
+  for (const { clip } of allClips()) if (clip.link) count[clip.link] = (count[clip.link] || 0) + 1;
+  for (const { clip } of allClips()) if (clip.link && count[clip.link] < 2) delete clip.link;
+}
+
+// ---------------------------------------------------------------- persistence
+// The edit itself is small and lives in localStorage; the imported files are far too big for
+// that, so they go in IndexedDB. Together they let a refresh pick up exactly where you left off.
+const SAVE_KEY = 'videoedit.project';
+let resetting = false;
+function saveProject() {
+  if (resetting) return;
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: state.tracks, W, H, sizeLocked, time, zoom: +$('#zoom').value }));
+  } catch (err) { console.warn('could not save project', err); }
+}
+window.addEventListener('pagehide', saveProject); // catches playhead / zoom changes
+
+const dbReady = new Promise((res, rej) => {
+  const rq = indexedDB.open('videoedit', 1);
+  rq.onupgradeneeded = () => rq.result.createObjectStore('media', { keyPath: 'id' });
+  rq.onsuccess = () => res(rq.result);
+  rq.onerror = () => rej(rq.error);
+});
+async function mediaStore(mode, fn) {
+  const db = await dbReady;
+  return new Promise((res, rej) => {
+    const tx = db.transaction('media', mode);
+    const rq = fn(tx.objectStore('media'));
+    tx.oncomplete = () => res(rq.result);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  });
+}
+async function loadSavedMedia() {
+  let recs = [];
+  try {
+    // never let a stuck database keep the editor from starting
+    recs = await Promise.race([
+      mediaStore('readonly', st => st.getAll()),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 5000)),
+    ]);
+  } catch (err) { console.warn('could not read saved media', err); }
+  recs.sort((a, b) => a.added - b.added);
+  for (const { file, added, ...m } of recs) {
+    m.url = URL.createObjectURL(file);
+    if (m.type === 'image') {
+      m.img = new Image();
+      m.img.src = m.url;
+      try { await m.img.decode(); } catch { continue; }
+    }
+    media.set(m.id, m);
+  }
+}
+async function newProject() {
+  if (!confirm('Start a new project? This clears the timeline and all imported media.')) return;
+  resetting = true;
+  localStorage.removeItem(SAVE_KEY);
+  try { await mediaStore('readwrite', st => st.clear()); } catch {}
+  location.reload();
+}
+
+// ---------------------------------------------------------------- undo
+const history = [];
+let hIndex = -1;
+function commit() {
+  history.splice(hIndex + 1);
+  history.push(JSON.stringify(state.tracks));
+  hIndex = history.length - 1;
+  saveProject();
+}
+function restore(i) {
+  if (i < 0 || i >= history.length) return;
+  hIndex = i;
+  state.tracks = JSON.parse(history[i]);
+  if (!findClip(selectedId)) selectedId = null;
+  extraSel.clear();
+  syncElements();
+  renderAll();
+}
+/** Call after any structural edit. */
+function changed() {
+  normalizeLinks();
+  syncElements();
+  commit();
+  renderAll();
+}
+
+// ---------------------------------------------------------------- audio graph + per-clip media elements
+let actx, master, streamDest;
+function ensureAudio() {
+  if (actx) return;
+  actx = new AudioContext();
+  master = actx.createGain();
+  master.connect(actx.destination);
+  streamDest = actx.createMediaStreamDestination();
+  master.connect(streamDest);
+}
+
+// Every video/audio clip owns its own element so cuts can be pre-seeked and play back seamlessly.
+const clipEls = new Map(); // clipId -> {el, src, gain}
+function syncElements() {
+  const live = new Set();
+  for (const { clip } of allClips()) {
+    if (!timed(clip)) continue;
+    live.add(clip.id);
+    if (clipEls.has(clip.id)) continue;
+    ensureAudio();
+    const el = document.createElement(clip.type);
+    el.preload = 'auto';
+    el.src = media.get(clip.mediaId).url;
+    el.currentTime = clip.in;
+    const src = actx.createMediaElementSource(el);
+    const gain = actx.createGain();
+    gain.gain.value = 0;
+    src.connect(gain).connect(master);
+    clipEls.set(clip.id, { el, src, gain });
+  }
+  for (const [id, o] of clipEls) {
+    if (live.has(id)) continue;
+    o.el.pause();
+    o.src.disconnect();
+    o.gain.disconnect();
+    o.el.removeAttribute('src');
+    o.el.load();
+    clipEls.delete(id);
+  }
+}
+
+// ---------------------------------------------------------------- import
+function mediaType(f) {
+  const t = f.type.split('/')[0];
+  if (t === 'video' || t === 'audio' || t === 'image') return t;
+  if (/\.(mkv|mov|mp4|webm|m4v)$/i.test(f.name)) return 'video';
+  return null;
+}
+
+async function importFiles(files) {
+  for (const f of files) {
+    const type = mediaType(f);
+    if (!type) { toast(`${f.name}: not a video, audio or image file`); continue; }
+    const url = URL.createObjectURL(f);
+    const m = { id: newId('m'), name: f.name, type, url, duration: 5, width: 0, height: 0 };
+    try {
+      if (type === 'image') {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        m.img = img; m.width = img.naturalWidth; m.height = img.naturalHeight;
+      } else {
+        const el = document.createElement(type);
+        el.preload = 'metadata';
+        el.src = url;
+        await new Promise((res, rej) => { el.onloadedmetadata = res; el.onerror = () => rej(new Error('unsupported')); });
+        if (!isFinite(el.duration)) {
+          // Recordings made by MediaRecorder have no duration header; seeking far ahead makes the browser work it out.
+          await new Promise(res => {
+            el.ontimeupdate = () => { if (isFinite(el.duration)) res(); };
+            el.currentTime = 1e9;
+            setTimeout(res, 4000);
+          });
+        }
+        if (!isFinite(el.duration)) throw new Error('unknown duration');
+        m.duration = el.duration; m.width = el.videoWidth || 0; m.height = el.videoHeight || 0;
+        el.removeAttribute('src'); el.load();
+      }
+    } catch (err) {
+      toast(`${f.name}: this browser can't decode that file`);
+      URL.revokeObjectURL(url);
+      continue;
+    }
+    media.set(m.id, m);
+    const { url: _url, img: _img, ...rec } = m;
+    mediaStore('readwrite', st => st.put({ ...rec, file: f, added: Date.now() + media.size }))
+      .catch(() => toast(`${f.name}: no browser storage left, it won't survive a refresh`));
+    if (type === 'video' && !sizeLocked && m.width) {
+      sizeLocked = true;
+      setProjectSize(m.width, m.height);
+    }
+  }
+  renderBin();
+}
+
+function renderBin() {
+  $('#bin').innerHTML = [...media.values()].map(m => `
+    <div class="bin-item" draggable="true" data-media="${m.id}" title="Drag onto a track, or press + to append">
+      <span class="badge">${m.type.slice(0, 3).toUpperCase()}</span>
+      <span class="name">${esc(m.name)}</span>
+      <span class="dur">${m.type === 'image' ? '' : fmt(m.duration)}</span>
+      <button data-add="${m.id}">+</button>
+    </div>`).join('');
+}
+
+// ---------------------------------------------------------------- edit operations
+function addTrack(kind, audio) {
+  const label = kind === 'fx' ? 'Blur ' : audio ? 'Audio ' : 'Video ';
+  const n = state.tracks.filter(t => t.name.startsWith(label)).length + 1;
+  const track = { id: newId('t'), kind, name: label + n, muted: false, hidden: false, clips: [] };
+  // fx tracks stay on top; a new video track goes above the existing video tracks; audio goes to the bottom
+  const at = kind === 'fx' ? 0 : audio ? state.tracks.length : state.tracks.filter(t => t.kind === 'fx').length;
+  state.tracks.splice(at, 0, track);
+  return track;
+}
+
+const overlaps = (track, clip, start, ignore) =>
+  track.clips.some(o => o !== clip && !(ignore && ignore.has(o)) && start < o.start + o.dur - EPS && start + clip.dur > o.start + EPS);
+
+/** Nearest start time to `desired` at which `clip` fits on `track` without overlapping. */
+function resolve(track, clip, desired) {
+  const others = track.clips.filter(o => o !== clip);
+  const candidates = [desired, ...others.map(o => o.start + o.dur), ...others.map(o => o.start - clip.dur)]
+    .filter(s => s >= -EPS && !overlaps(track, clip, s));
+  candidates.sort((a, b) => Math.abs(a - desired) - Math.abs(b - desired));
+  return Math.max(0, candidates[0]);
+}
+
+function addClip(m, track, t) {
+  if (!track || track.kind !== 'media') track = [...state.tracks].reverse().find(tr => tr.kind === 'media') || addTrack('media');
+  const c = { id: newId('c'), type: m.type, mediaId: m.id, start: 0, dur: m.type === 'image' ? 5 : m.duration, in: 0, volume: 1 };
+  const desired = t ?? Math.max(0, ...track.clips.map(o => o.start + o.dur));
+  c.start = resolve(track, c, Math.max(0, desired));
+  track.clips.push(c);
+  selectedId = c.id;
+  changed();
+}
+
+function addBlur() {
+  const c = { id: newId('c'), type: 'blur', start: time, dur: 3, rect: { x: 0.35, y: 0.35, w: 0.3, h: 0.3 }, strength: 30 };
+  const track = state.tracks.find(tr => tr.kind === 'fx' && !overlaps(tr, c, c.start)) || addTrack('fx');
+  track.clips.push(c);
+  selectedId = c.id;
+  changed();
+}
+
+function splitAtPlayhead() {
+  const hits = allClips().filter(({ clip: c }) => time > c.start + MIN_DUR && time < c.start + c.dur - MIN_DUR);
+  const ids = selectedIds();
+  const sel = hits.filter(h => ids.includes(h.clip.id));
+  const targets = new Set(sel.length ? sel : hits);
+  if (!targets.size) return;
+  for (const t of [...targets]) for (const h of hits) if (t.clip.link && h.clip.link === t.clip.link) targets.add(h);
+  const relink = new Map(); // the right-hand halves of a merged group form a new merged group
+  for (const { clip: c, track } of targets) {
+    const left = time - c.start;
+    const right = JSON.parse(JSON.stringify(c));
+    right.id = newId('c');
+    right.start = time;
+    right.dur = c.dur - left;
+    if (timed(c)) right.in = c.in + left;
+    if (c.link) {
+      if (!relink.has(c.link)) relink.set(c.link, newId('l'));
+      right.link = relink.get(c.link);
+    }
+    c.dur = left;
+    track.clips.push(right);
+  }
+  changed();
+}
+
+function deleteSelected() {
+  const ids = new Set();
+  for (const id of selectedIds()) {
+    ids.add(id);
+    for (const m of linkMates(findClip(id).clip)) ids.add(m.clip.id);
+  }
+  if (!ids.size) return;
+  for (const tr of state.tracks) tr.clips = tr.clips.filter(c => !ids.has(c.id));
+  selectedId = null;
+  extraSel.clear();
+  changed();
+}
+
+/** Merge: link every selected clip (and whatever they were already merged with) into one group. */
+function mergeSelected() {
+  const ids = selectedIds();
+  if (ids.length < 2) { toast('Shift+click a second clip, then press Merge'); return; }
+  const link = newId('l');
+  for (const id of ids) {
+    const c = findClip(id).clip;
+    for (const m of linkMates(c)) m.clip.link = link;
+    c.link = link;
+  }
+  changed();
+}
+
+/** Demerge: unlink merged clips; on an unmerged video clip, detach its audio into a clip of its own. */
+function demergeSelected() {
+  const sel = selectedIds().map(findClip);
+  const links = new Set(sel.map(f => f.clip.link).filter(Boolean));
+  if (links.size) {
+    for (const { clip } of allClips()) if (links.has(clip.link)) delete clip.link;
+    changed();
+    return;
+  }
+  let done = false;
+  for (const { clip: c, track } of sel) {
+    if (c.type !== 'video' || c.noAudio) continue;
+    const a = { id: newId('c'), type: 'audio', mediaId: c.mediaId, start: c.start, dur: c.dur, in: c.in, volume: c.volume };
+    const dest = state.tracks.slice(state.tracks.indexOf(track) + 1).find(t => t.kind === 'media' && !overlaps(t, a, a.start))
+      || addTrack('media', true);
+    dest.clips.push(a);
+    c.noAudio = true;
+    done = true;
+  }
+  if (done) changed();
+  else toast('Select a video clip that still has its audio, or merged clips');
+}
+
+function select(id, add) {
+  if (add && id && selectedId && id !== selectedId) {
+    extraSel.add(selectedId);
+    extraSel.delete(id);
+    selectedId = id;
+  } else {
+    if (selectedId === id && !extraSel.size) return;
+    extraSel.clear();
+    selectedId = id;
+  }
+  renderAll();
+}
+
+// ---------------------------------------------------------------- playback
+function seek(t) {
+  time = Math.max(0, t);
+  if (playing) { playT0 = time; playWall0 = performance.now(); }
+}
+function play() {
+  if (playing) return;
+  const end = projectEnd();
+  if (end <= 0) return;
+  if (time >= end - 0.01) time = 0;
+  ensureAudio();
+  actx.resume();
+  playing = true;
+  playT0 = time;
+  playWall0 = performance.now();
+  $('#btn-play').textContent = 'Pause';
+}
+function pause() {
+  playing = false;
+  $('#btn-play').textContent = 'Play';
+}
+
+/** Drive every clip's media element toward where the playhead says it should be. */
+function syncMedia() {
+  for (const { clip: c, track } of allClips()) {
+    const o = clipEls.get(c.id);
+    if (!o) continue;
+    const el = o.el;
+    const active = isActive(c);
+    const want = c.in + (time - c.start);
+    if (active && playing) {
+      if (el.paused) {
+        if (Math.abs(el.currentTime - want) > 0.05) el.currentTime = want;
+        el.play().catch(() => {});
+      } else if (Math.abs(el.currentTime - want) > 0.25) {
+        el.currentTime = want;
+      }
+    } else {
+      if (!el.paused) el.pause();
+      if (!el.seeking) {
+        if (active) {
+          if (Math.abs(el.currentTime - want) > 0.01) el.currentTime = want;
+        } else if (playing && c.start > time && c.start - time < 2 && Math.abs(el.currentTime - c.in) > 0.01) {
+          el.currentTime = c.in; // cue up the next cut
+        }
+      }
+    }
+    o.gain.gain.value = active && playing && !track.muted && !c.noAudio ? c.volume : 0;
+  }
+}
+
+// ---------------------------------------------------------------- compositing
+function draw() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  for (let i = state.tracks.length - 1; i >= 0; i--) {
+    const tr = state.tracks[i];
+    if (tr.kind !== 'media' || tr.hidden) continue;
+    for (const c of tr.clips) {
+      if (!isActive(c)) continue;
+      let src, sw, sh;
+      if (c.type === 'video') {
+        const o = clipEls.get(c.id);
+        if (!o || o.el.readyState < 1 || !o.el.videoWidth) continue;
+        src = o.el; sw = src.videoWidth; sh = src.videoHeight;
+      } else if (c.type === 'image') {
+        const m = media.get(c.mediaId);
+        src = m.img; sw = m.width; sh = m.height;
+      } else continue;
+      const s = Math.min(W / sw, H / sh);
+      ctx.drawImage(src, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
+    }
+  }
+  for (const tr of state.tracks) {
+    if (tr.kind !== 'fx' || tr.hidden) continue;
+    for (const c of tr.clips) if (isActive(c)) drawBlur(c);
+  }
+}
+
+const hasFilter = 'filter' in ctx;
+function drawBlur(c) {
+  const x = Math.round(c.rect.x * W), y = Math.round(c.rect.y * H);
+  const w = Math.round(c.rect.w * W), h = Math.round(c.rect.h * H);
+  const r = c.strength * H / 1080;
+  const pad = Math.ceil(r * 3);
+  // Snapshot the region plus a margin, so the blur has real pixels to sample at the rectangle's edges.
+  const sx = Math.max(0, x - pad), sy = Math.max(0, y - pad);
+  const sw = Math.min(W, x + w + pad) - sx, sh = Math.min(H, y + h + pad) - sy;
+  if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  if (hasFilter) {
+    tmpCanvas.width = sw; tmpCanvas.height = sh;
+    tmpCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    ctx.filter = `blur(${r}px)`;
+    // First an enlarged copy as an opaque base (otherwise the blur fades to transparent where the
+    // region touches the canvas border and the original shows through), then the real thing.
+    ctx.drawImage(tmpCanvas, sx - pad, sy - pad, sw + 2 * pad, sh + 2 * pad);
+    ctx.drawImage(tmpCanvas, sx, sy);
+  } else {
+    // No canvas filters (Safari): shrink and re-enlarge instead.
+    const k = Math.max(2, r);
+    tmpCanvas.width = Math.max(1, Math.round(w / k)); tmpCanvas.height = Math.max(1, Math.round(h / k));
+    tmpCtx.drawImage(canvas, x, y, w, h, 0, 0, tmpCanvas.width, tmpCanvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(tmpCanvas, x, y, w, h);
+  }
+  ctx.restore();
+}
+
+function tick() {
+  if (playing) {
+    time = playT0 + (performance.now() - playWall0) / 1000;
+    const end = projectEnd();
+    if (time >= end) {
+      time = end;
+      pause();
+      if (exporting) finishExport(false);
+    }
+  }
+  syncMedia();
+  draw();
+  updatePlayhead();
+  if (exporting) $('#export-progress').value = time / exporting.end;
+  requestAnimationFrame(tick);
+}
+
+// ---------------------------------------------------------------- project size / stage
+function setProjectSize(w, h) {
+  W = w & ~1; H = h & ~1; // encoders want even dimensions
+  canvas.width = W; canvas.height = H;
+  const sel = $('#sel-size'), v = `${W}x${H}`;
+  if (![...sel.options].some(o => o.value === v)) sel.add(new Option(v, v));
+  sel.value = v;
+  fitStage();
+  saveProject();
+}
+function fitStage() {
+  const box = $('#preview').getBoundingClientRect();
+  const s = Math.min((box.width - 24) / W, (box.height - 24) / H);
+  stage.style.width = Math.max(10, W * s) + 'px';
+  stage.style.height = Math.max(10, H * s) + 'px';
+}
+new ResizeObserver(fitStage).observe($('#preview'));
+
+// ---------------------------------------------------------------- blur box on the preview
+function updateOverlay() {
+  const f = findClip(selectedId);
+  const on = !!f && f.clip.type === 'blur';
+  overlay.classList.toggle('active', on);
+  if (!on) return;
+  const r = f.clip.rect;
+  blurBox.style.left = r.x * 100 + '%';
+  blurBox.style.top = r.y * 100 + '%';
+  blurBox.style.width = r.w * 100 + '%';
+  blurBox.style.height = r.h * 100 + '%';
+}
+
+overlay.addEventListener('pointerdown', e => {
+  const f = findClip(selectedId);
+  if (!f || f.clip.type !== 'blur' || e.button !== 0) return;
+  e.preventDefault();
+  const c = f.clip, r0 = { ...c.rect };
+  const b = overlay.getBoundingClientRect();
+  const P = ev => ({ x: clamp((ev.clientX - b.left) / b.width, 0, 1), y: clamp((ev.clientY - b.top) / b.height, 0, 1) });
+  const p0 = P(e);
+  const handle = e.target.dataset.h;
+  const mode = handle ? 'resize' : e.target === blurBox ? 'move' : 'draw';
+  // resize/draw both stretch a rectangle between a fixed anchor corner and the pointer
+  const ax = mode === 'draw' ? p0.x : handle && handle.includes('w') ? r0.x + r0.w : r0.x;
+  const ay = mode === 'draw' ? p0.y : handle && handle.includes('n') ? r0.y + r0.h : r0.y;
+  let dirty = false;
+  drag(ev => {
+    const p = P(ev);
+    if (mode === 'move') {
+      c.rect.x = clamp(r0.x + p.x - p0.x, 0, 1 - r0.w);
+      c.rect.y = clamp(r0.y + p.y - p0.y, 0, 1 - r0.h);
+    } else {
+      if (mode === 'draw' && !dirty && Math.hypot(p.x - p0.x, p.y - p0.y) < 0.01) return;
+      c.rect = {
+        x: Math.min(ax, p.x), y: Math.min(ay, p.y),
+        w: Math.max(0.01, Math.abs(p.x - ax)), h: Math.max(0.01, Math.abs(p.y - ay)),
+      };
+    }
+    dirty = true;
+    updateOverlay();
+  }, () => { if (dirty) commit(); });
+});
+
+function drag(move, up) {
+  const onUp = ev => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', onUp);
+    up(ev);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', onUp);
+}
+
+// ---------------------------------------------------------------- timeline rendering
+function renderTimeline() {
+  const viewW = tlScroll.clientWidth - 130;
+  const lenSec = Math.max(projectEnd() + 10, viewW / pps);
+  const laneW = Math.ceil(lenSec * pps);
+
+  const step = [0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800].find(s => s * pps >= 70) || 3600;
+  let ticks = '';
+  for (let t = 0; t <= lenSec; t += step) {
+    const label = step < 1 ? fmt(t).slice(0, -1) : fmt(t).slice(0, -3);
+    ticks += `<div class="tick" style="left:${t * pps}px">${label}</div>`;
+  }
+  let html = `<div class="row ruler-row"><div class="hdr"></div><div class="lane ruler" id="ruler" style="width:${laneW}px">${ticks}<div id="ph-knob"></div></div></div>`;
+
+  const selIds = selectedIds();
+  const selLinks = new Set(selIds.map(id => findClip(id).clip.link).filter(Boolean));
+  for (const tr of state.tracks) {
+    const clips = tr.clips.map(c => {
+      let name = c.type === 'blur' ? 'Blur' : media.get(c.mediaId).name;
+      if (c.noAudio) name += ' (video only)';
+      else if (c.type === 'audio' && media.get(c.mediaId).type === 'video') name += ' (audio)';
+      if (c.link) name = '\u{1F517} ' + name;
+      const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
+      return `<div class="clip ${c.type}${cls}" data-clip="${c.id}"
+        style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
+        <div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
+    }).join('');
+    html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
+      <div class="hdr">
+        <span class="tname">${esc(tr.name)}</span>
+        ${tr.kind === 'media' ? `<button data-act="mute" data-track="${tr.id}" class="${tr.muted ? 'on' : ''}" title="Mute audio">M</button>` : ''}
+        <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.kind === 'fx' ? 'Disable' : 'Hide'}">H</button>
+        <button data-act="del" data-track="${tr.id}" title="Delete track">&times;</button>
+      </div>
+      <div class="lane" data-track="${tr.id}" style="width:${laneW}px">${clips}</div></div>`;
+  }
+  tlInner.innerHTML = html + '<div id="playhead"></div>';
+  updatePlayhead();
+}
+
+function updatePlayhead() {
+  const ph = $('#playhead');
+  if (!ph) return;
+  const x = 130 + time * pps;
+  ph.style.left = x + 'px';
+  $('#ph-knob').style.left = time * pps + 'px';
+  $('#time').textContent = `${fmt(time)} / ${fmt(projectEnd())}`;
+  blurBox.classList.toggle('inactive', !(findClip(selectedId) && isActive(findClip(selectedId).clip)));
+  if (playing) { // keep the playhead in view
+    const right = tlScroll.scrollLeft + tlScroll.clientWidth;
+    if (x > right - 20 || x < tlScroll.scrollLeft + 130) tlScroll.scrollLeft = x - 180;
+  }
+}
+
+function renderInspector() {
+  const f = findClip(selectedId);
+  if (!f) {
+    inspector.innerHTML = `<h3>Shortcuts</h3><p class="hint">
+      <kbd>Space</kbd> play / pause<br><kbd>S</kbd> split at playhead<br><kbd>Del</kbd> delete clip<br>
+      <kbd>B</kbd> add blur region<br><kbd>Shift</kbd>+click select several<br><kbd>G</kbd> merge selected clips<br><kbd>U</kbd> demerge (detach audio / unlink)<br><kbd>&larr;</kbd> <kbd>&rarr;</kbd> step one frame<br>
+      <kbd>Home</kbd> <kbd>End</kbd> jump<br><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd> undo / redo<br>
+      <kbd>Ctrl</kbd>+wheel zoom timeline</p>
+      <p class="hint">Drag clips to move them between tracks, drag their edges to trim. Upper tracks cover lower ones.</p>`;
+    return;
+  }
+  const c = f.clip;
+  let html = `<h3>${esc(c.type === 'blur' ? 'Blur region' : media.get(c.mediaId).name)}</h3>
+    <label>Start (s)<input type="number" data-f="start" min="0" step="0.1" value="${c.start.toFixed(2)}"></label>
+    <label>Duration (s)<input type="number" data-f="dur" min="${MIN_DUR}" step="0.1" value="${c.dur.toFixed(2)}"></label>`;
+  if (c.type === 'blur') {
+    html += `<label>Blur strength<input type="range" data-f="strength" min="2" max="100" value="${c.strength}"></label>
+      <p class="hint">On the preview: drag the box to move it, drag a corner to resize, or drag anywhere else to draw a new box.</p>`;
+  } else if (timed(c) && !c.noAudio) {
+    html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
+  }
+  const mates = linkMates(c).length;
+  if (mates) html += `<p class="hint">Merged with ${mates} other clip${mates > 1 ? 's' : ''}: they move, split and delete together. Demerge to separate them.</p>`;
+  else if (c.type === 'video' && !c.noAudio) html += `<p class="hint">Audio is merged into this clip. Demerge to split it off into its own clip.</p>`;
+  if (extraSel.size) html += `<p class="hint">${selectedIds().length} clips selected. Merge to link them.</p>`;
+  inspector.innerHTML = html;
+}
+
+inspector.addEventListener('input', e => {
+  const f = findClip(selectedId), field = e.target.dataset.f;
+  if (f && e.target.type === 'range') f.clip[field] = +e.target.value; // live preview while sliding
+});
+inspector.addEventListener('change', e => {
+  const f = findClip(selectedId), field = e.target.dataset.f;
+  if (!f || !field) return;
+  const { clip: c, track } = f;
+  const v = +e.target.value;
+  if (field === 'start' && isFinite(v)) {
+    c.start = resolve(track, c, Math.max(0, v));
+  } else if (field === 'dur' && isFinite(v)) {
+    const next = Math.min(Infinity, ...track.clips.filter(o => o !== c && o.start >= c.start).map(o => o.start));
+    const srcLeft = timed(c) ? media.get(c.mediaId).duration - c.in : Infinity;
+    c.dur = clamp(v, MIN_DUR, Math.min(next - c.start, srcLeft));
+  } else if (e.target.type === 'range') {
+    c[field] = v;
+  }
+  commit();
+  renderAll();
+});
+
+function renderAll() {
+  renderTimeline();
+  renderInspector();
+  updateOverlay();
+}
+
+// ---------------------------------------------------------------- timeline interaction
+const pointerTime = e => (e.clientX - $('#ruler').getBoundingClientRect().left) / pps;
+
+function snapPoints(exclude) {
+  const pts = [0, time];
+  for (const { clip: c } of allClips()) if (!exclude.has(c)) pts.push(c.start, c.start + c.dur);
+  return pts;
+}
+/** Smallest shift (within 8px) that puts one of `edges` on a snap point; 0 if none is close. */
+function snapDelta(edges, exclude) {
+  let best = 8 / pps, delta = 0;
+  for (const p of snapPoints(exclude)) for (const e of edges) {
+    if (Math.abs(p - e) < best) { best = Math.abs(p - e); delta = p - e; }
+  }
+  return delta;
+}
+
+tlInner.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || e.target.closest('button')) return;
+  const clipEl = e.target.closest('.clip');
+  if (e.target.id === 'playhead') { // grabbing the red line scrubs, even where it crosses a clip
+    e.preventDefault();
+    drag(ev => seek(pointerTime(ev)), () => {});
+  } else if (clipEl) {
+    e.preventDefault();
+    const id = clipEl.dataset.clip;
+    const handle = e.target.closest('.h');
+    const side = handle && (handle.classList.contains('l') ? 'l' : 'r');
+    select(id, e.shiftKey);
+    if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
+  } else if (e.target.closest('.lane')) {
+    e.preventDefault();
+    if (!e.target.closest('.ruler')) select(null);
+    seek(pointerTime(e));
+    drag(ev => seek(pointerTime(ev)), () => {});
+  }
+});
+
+function startMove(e, id) {
+  const grab = pointerTime(e) - findClip(id).clip.start;
+  const x0 = e.clientX, y0 = e.clientY;
+  let moved = false;
+  drag(ev => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+    moved = true;
+    let { clip: c, track } = findClip(id);
+    const lane = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('.lane[data-track]');
+    const over = lane && state.tracks.find(t => t.id === lane.dataset.track);
+    const mates = linkMates(c);
+    const group = new Set([c, ...mates.map(m => m.clip)]);
+    const target = over && over.kind === track.kind && !mates.some(m => m.track === over) ? over : track;
+    const moveTo = dest => {
+      if (dest === track) return;
+      track.clips.splice(track.clips.indexOf(c), 1);
+      dest.clips.push(c);
+    };
+    let s = Math.max(0, pointerTime(ev) - grab);
+    s += snapDelta([s, s + c.dur], group);
+    if (!mates.length) {
+      moveTo(target);
+      c.start = resolve(target, c, Math.max(0, s));
+    } else {
+      // A merged group keeps its internal offsets, so it only moves when every member fits.
+      const d = Math.max(s - c.start, -Math.min(...[...group].map(g => g.start)));
+      const fits = tr => !overlaps(tr, c, c.start + d, group)
+        && mates.every(m => !overlaps(m.track, m.clip, m.clip.start + d, group));
+      const dest = fits(target) ? target : fits(track) ? track : null;
+      if (dest) {
+        moveTo(dest);
+        for (const g of group) g.start += d;
+      }
+    }
+    renderTimeline();
+  }, () => { if (moved) { commit(); renderInspector(); } });
+}
+
+function startTrim(id, side) {
+  const { clip: c, track } = findClip(id);
+  const end0 = c.start + c.dur;
+  const others = track.clips.filter(o => o !== c);
+  const prevEnd = Math.max(0, ...others.filter(o => o.start + o.dur <= c.start + EPS).map(o => o.start + o.dur));
+  const nextStart = Math.min(Infinity, ...others.filter(o => o.start >= end0 - EPS).map(o => o.start));
+  const srcDur = timed(c) ? media.get(c.mediaId).duration : Infinity;
+  let dirty = false;
+  drag(ev => {
+    let t = pointerTime(ev);
+    t += snapDelta([t], new Set([c]));
+    if (side === 'l') {
+      const lo = timed(c) ? Math.max(prevEnd, c.start - c.in) : prevEnd;
+      t = clamp(t, lo, end0 - MIN_DUR);
+      if (timed(c)) c.in = Math.max(0, c.in + t - c.start);
+      c.start = t;
+      c.dur = end0 - t;
+    } else {
+      const hi = timed(c) ? Math.min(nextStart, c.start + srcDur - c.in) : nextStart;
+      t = clamp(t, c.start + MIN_DUR, hi);
+      c.dur = t - c.start;
+    }
+    dirty = true;
+    renderTimeline();
+  }, () => { if (dirty) { commit(); renderInspector(); } });
+}
+
+tlInner.addEventListener('click', e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const i = state.tracks.findIndex(t => t.id === btn.dataset.track);
+  const tr = state.tracks[i];
+  if (btn.dataset.act === 'mute') tr.muted = !tr.muted;
+  if (btn.dataset.act === 'hide') tr.hidden = !tr.hidden;
+  if (btn.dataset.act === 'del') {
+    state.tracks.splice(i, 1);
+    if (!findClip(selectedId)) selectedId = null;
+  }
+  changed();
+});
+
+function setZoom(v) {
+  $('#zoom').value = v;
+  pps = 2 * Math.pow(200, v / 100); // 2 .. 400 px per second
+  renderTimeline();
+}
+$('#zoom').addEventListener('input', e => setZoom(+e.target.value));
+tlScroll.addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  setZoom(clamp(+$('#zoom').value - Math.sign(e.deltaY) * 4, 0, 100));
+}, { passive: false });
+window.addEventListener('resize', renderTimeline);
+
+// ---------------------------------------------------------------- drag & drop (files from the OS, media from the bin)
+$('#bin').addEventListener('dragstart', e => {
+  const item = e.target.closest('.bin-item');
+  if (item) e.dataTransfer.setData('text/plain', 'media:' + item.dataset.media);
+});
+$('#bin').addEventListener('click', e => {
+  const id = e.target.dataset.add;
+  if (id) addClip(media.get(id));
+});
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  if (e.dataTransfer.files.length) { importFiles([...e.dataTransfer.files]); return; }
+  const m = media.get(e.dataTransfer.getData('text/plain').replace(/^media:/, ''));
+  const lane = e.target.closest?.('.lane[data-track]');
+  if (!m || !lane) return;
+  const t = Math.max(0, pointerTime(e));
+  addClip(m, state.tracks.find(tr => tr.id === lane.dataset.track), t + snapDelta([t], new Set()));
+});
+
+// ---------------------------------------------------------------- export
+async function exportVideo() {
+  const end = projectEnd();
+  if (end <= 0) { toast('Nothing on the timeline to export'); return; }
+  if (!window.MediaRecorder) { toast('This browser has no MediaRecorder'); return; }
+  const mime = ['video/mp4;codecs="avc1.640033,mp4a.40.2"', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  if (!mime) { toast('No supported recording format'); return; }
+
+  pause();
+  select(null);
+  ensureAudio();
+  await actx.resume();
+  $('#export-progress').value = 0;
+  $('#export-modal').hidden = false;
+
+  // Park on the first frame and wait for the clips there to be decoded before rolling.
+  seek(0);
+  const t0 = performance.now();
+  await new Promise(res => {
+    const check = () => {
+      const ready = allClips().every(({ clip: c }) => {
+        const o = clipEls.get(c.id);
+        return !o || !isActive(c) || (o.el.readyState >= 2 && !o.el.seeking);
+      });
+      if (ready && performance.now() - t0 > 300 || performance.now() - t0 > 5000) res(); else setTimeout(check, 50);
+    };
+    check();
+  });
+  if ($('#export-modal').hidden) return; // cancelled while waiting
+
+  const stream = canvas.captureStream(FPS);
+  for (const tr of streamDest.stream.getAudioTracks()) stream.addTrack(tr);
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
+  const chunks = [];
+  const ex = exporting = { rec, end, cancelled: false };
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {
+    stream.getVideoTracks().forEach(t => t.stop());
+    if (ex.cancelled) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(chunks, { type: mime.split(';')[0] }));
+    a.download = 'export.' + (mime.startsWith('video/mp4') ? 'mp4' : 'webm');
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  };
+  rec.start(1000);
+  play();
+}
+
+function finishExport(cancelled) {
+  $('#export-modal').hidden = true;
+  const ex = exporting;
+  if (!ex) return;
+  exporting = null;
+  ex.cancelled = cancelled;
+  pause();
+  ex.rec.stop();
+}
+
+// ---------------------------------------------------------------- buttons, keyboard
+let toastTimer;
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 4000);
+}
+
+$('#btn-new').onclick = newProject;
+$('#btn-import').onclick = () => $('#file-input').click();
+$('#file-input').onchange = e => { importFiles([...e.target.files]); e.target.value = ''; };
+$('#sel-size').onchange = e => {
+  const [w, h] = e.target.value.split('x').map(Number);
+  sizeLocked = true;
+  setProjectSize(w, h);
+};
+$('#btn-undo').onclick = () => restore(hIndex - 1);
+$('#btn-redo').onclick = () => restore(hIndex + 1);
+$('#btn-export').onclick = exportVideo;
+$('#btn-cancel-export').onclick = () => finishExport(true);
+$('#btn-play').onclick = () => (playing ? pause() : play());
+$('#btn-split').onclick = splitAtPlayhead;
+$('#btn-delete').onclick = deleteSelected;
+$('#btn-blur').onclick = addBlur;
+$('#btn-merge').onclick = mergeSelected;
+$('#btn-demerge').onclick = demergeSelected;
+$('#btn-track').onclick = () => { addTrack('media'); changed(); };
+
+document.addEventListener('keydown', e => {
+  if (exporting || !$('#export-modal').hidden) return;
+  if (e.target.matches('input[type=number], input[type=text], select')) return;
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
+    if (k === 'y') { e.preventDefault(); restore(hIndex + 1); }
+    return;
+  }
+  if (k === ' ') { e.preventDefault(); playing ? pause() : play(); }
+  else if (k === 's') splitAtPlayhead();
+  else if (k === 'b') addBlur();
+  else if (k === 'g') mergeSelected();
+  else if (k === 'u') demergeSelected();
+  else if (k === 'delete' || k === 'backspace') deleteSelected();
+  else if (k === 'arrowleft') { e.preventDefault(); seek(time - 1 / FPS); }
+  else if (k === 'arrowright') { e.preventDefault(); seek(time + 1 / FPS); }
+  else if (k === 'home') seek(0);
+  else if (k === 'end') seek(projectEnd());
+});
+
+// ---------------------------------------------------------------- boot
+(async function boot() {
+  await loadSavedMedia();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
+  if (saved && Array.isArray(saved.tracks)) {
+    state.tracks = saved.tracks;
+    // drop anything whose source file didn't make it into storage, or that is malformed
+    for (const tr of state.tracks) tr.clips = tr.clips.filter(c => c.dur > 0 && c.start >= 0 && (c.type === 'blur' || media.has(c.mediaId)));
+    W = saved.W || W; H = saved.H || H;
+    sizeLocked = !!saved.sizeLocked;
+    time = saved.time || 0;
+  } else {
+    addTrack('fx');
+    addTrack('media');
+    addTrack('media');
+  }
+  $('#zoom').value = saved?.zoom ?? 60;
+  setProjectSize(W, H);
+  normalizeLinks();
+  syncElements();
+  commit();
+  setZoom(+$('#zoom').value);
+  renderAll();
+  renderBin();
+  requestAnimationFrame(tick);
+})();

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Video Editor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <strong>Video Editor</strong>
+  <button id="btn-new" title="Clear the saved project and start over">New</button>
+  <button id="btn-import">Import media</button>
+  <input id="file-input" type="file" accept="video/*,audio/*,image/*,.mkv,.mov" multiple hidden>
+  <label class="inline">Canvas
+    <select id="sel-size">
+      <option>1920x1080</option>
+      <option>1280x720</option>
+      <option>3840x2160</option>
+      <option>1080x1920</option>
+      <option>1080x1080</option>
+    </select>
+  </label>
+  <span class="spacer"></span>
+  <button id="btn-undo" title="Undo (Ctrl+Z)">Undo</button>
+  <button id="btn-redo" title="Redo (Ctrl+Y)">Redo</button>
+  <button id="btn-export" class="primary">Export</button>
+</header>
+
+<main id="middle">
+  <aside id="bin-panel">
+    <h2>Media</h2>
+    <div id="bin"></div>
+  </aside>
+  <section id="preview">
+    <div id="stage">
+      <canvas id="canvas"></canvas>
+      <div id="overlay">
+        <div id="blur-box">
+          <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
+        </div>
+      </div>
+    </div>
+  </section>
+  <aside id="inspector"></aside>
+</main>
+
+<div id="transport">
+  <button id="btn-play" title="Play / pause (Space)">Play</button>
+  <span id="time">0:00.00 / 0:00.00</span>
+  <span class="sep"></span>
+  <button id="btn-split" title="Split at playhead (S)">Split</button>
+  <button id="btn-delete" title="Delete selected clip (Del)">Delete</button>
+  <button id="btn-merge" title="Link the selected clips so they move, split and delete together (Shift+click to select several, G)">Merge</button>
+  <button id="btn-demerge" title="Detach a video clip's audio into its own clip, or unlink merged clips (U)">Demerge</button>
+  <span class="sep"></span>
+  <button id="btn-blur" title="Add a blur region at the playhead (B)">+ Blur region</button>
+  <button id="btn-track">+ Video track</button>
+  <span class="spacer"></span>
+  <label class="inline">Zoom <input id="zoom" type="range" min="0" max="100" value="60"></label>
+</div>
+
+<div id="tl-scroll"><div id="tl-inner"></div></div>
+
+<div id="export-modal" hidden>
+  <div class="dialog">
+    <h3>Exporting…</h3>
+    <p>The timeline is recorded in real time. Keep this tab visible until it finishes.</p>
+    <progress id="export-progress" max="1" value="0"></progress>
+    <button id="btn-cancel-export">Cancel</button>
+  </div>
+</div>
+<div id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
