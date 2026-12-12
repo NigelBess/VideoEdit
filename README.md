@@ -4,6 +4,15 @@ A video editor that runs entirely in the browser: imported media, the project an
 
 Live at https://dw7m7jzqesk3x.cloudfront.net
 
+## Project files
+
+Save writes a `.wryshot` file; Open (or dropping the file on the page) loads one. It is an ordinary ZIP archive, so any archive tool can get the media back out:
+
+- `project.json`: the canvas size, the tracks and clips, and a list of the media with the path of each inside the archive. `formatVersion` goes up when a change would stop older versions of the app from opening the file.
+- `media/<id>.<ext>`: each imported or recorded file, unchanged.
+
+[src/projectFile.ts](src/projectFile.ts) defines the format; [src/zip.ts](src/zip.ts) reads and writes the archive without loading the media into memory.
+
 ## Working on it
 
 ```

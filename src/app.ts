@@ -1,4 +1,5 @@
 import { icons } from './icons';
+import { PROJECT_EXT, packProject, unpackProject } from './projectFile';
 import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
 import { version } from '../package.json';
 import type { AVClip, Clip, EffectKind, Media, MediaClip, Shape, ShapeKind, ShapesClip, Track } from './types';
@@ -73,10 +74,11 @@ function normalizeLinks() { // a link held by a single clip means nothing
 // that, so they go in IndexedDB. Together they let a refresh pick up exactly where you left off.
 const SAVE_KEY = 'videoedit.project';
 let resetting = false;
+let fileName = 'project' + PROJECT_EXT; // what the project was last saved or opened as
 function saveProject() {
   if (resetting) return;
   try {
-    localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: state.tracks, W, H, sizeLocked, time, zoom: +zoomInput.value }));
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: state.tracks, W, H, sizeLocked, time, zoom: +zoomInput.value, fileName }));
   } catch (err) { console.warn('could not save project', err); }
 }
 window.addEventListener('pagehide', saveProject); // catches playhead / zoom changes
@@ -122,6 +124,68 @@ async function newProject() {
   resetting = true;
   localStorage.removeItem(SAVE_KEY);
   try { await mediaStore('readwrite', st => st.clear()); } catch {}
+  location.reload();
+}
+
+// ---------------------------------------------------------------- project files
+// Save writes the edit and all its media into one .wryshot file (see projectFile.ts); Open replaces
+// what is in the browser with the contents of such a file.
+async function saveProjectFile() {
+  if (recording || exporting) return;
+  toast('Saving\u2026', false);
+  try {
+    let stored: MediaRecord[] = [];
+    try { stored = await mediaStore<MediaRecord[]>('readonly', st => st.getAll()); } catch {}
+    const items = await Promise.all([...media.values()].map(async ({ url, img, ...info }) => ({
+      info,
+      // normally the copy kept in browser storage; if that failed at import, the copy still held in memory
+      file: stored.find(r => r.id === info.id)?.file ?? new File([await (await fetch(url)).blob()], info.name),
+    })));
+    const blob = await packProject({ width: W, height: H, tracks: state.tracks, media: items }, version);
+    const picker = (window as any).showSaveFilePicker;
+    if (picker) { // lets the user choose where it goes, and writes it there without a second copy in memory
+      const handle = await picker({ suggestedName: fileName, types: [{ description: 'Wryshot project', accept: { 'application/zip': [PROJECT_EXT] } }] });
+      const out = await handle.createWritable();
+      await out.write(blob);
+      await out.close();
+      fileName = handle.name;
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    saveProject();
+    toast(`Saved ${fileName}`, false);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') { $('#toast').hidden = true; return; } // the file dialog was cancelled
+    console.error(err);
+    toast("Couldn't save the project");
+  }
+}
+
+async function openProjectFile(file: File) {
+  if (recording || exporting) return;
+  let project;
+  try { project = await unpackProject(file); } catch (err) { toast((err as Error).message); return; }
+  const busy = media.size > 0 || allClips().length > 0;
+  if (busy && !confirm(`Open ${file.name}? It replaces the project you have open now; save that first if you want to keep it.`)) return;
+  toast('Opening\u2026', false);
+  try {
+    await mediaStore('readwrite', st => {
+      st.clear();
+      let last!: IDBRequest;
+      project.media.forEach(({ info, file: f }, i) => { last = st.put({ ...info, file: f, added: i }); });
+      return last ?? st.count();
+    });
+  } catch (err) {
+    console.error(err);
+    toast("Couldn't open the project: the browser has no room to store its media");
+    return;
+  }
+  resetting = true; // the page is about to restart on the new project; don't let the old one save over it
+  localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: project.tracks, W: project.width, H: project.height, sizeLocked: true, time: 0, fileName: file.name }));
   location.reload();
 }
 
@@ -1053,7 +1117,11 @@ document.addEventListener('drop', e => {
   e.preventDefault();
   const dt = e.dataTransfer;
   if (!dt) return;
-  if (dt.files.length) { importFiles([...dt.files]); return; }
+  if (dt.files.length) {
+    const project = [...dt.files].find(f => f.name.toLowerCase().endsWith(PROJECT_EXT));
+    if (project) openProjectFile(project); else importFiles([...dt.files]);
+    return;
+  }
   const m = media.get(dt.getData('text/plain').replace(/^media:/, ''));
   const lane = (e.target as HTMLElement).closest?.<HTMLElement>('.lane[data-track]');
   if (!m || !lane) return;
@@ -1262,8 +1330,9 @@ function encodeWav(buf: AudioBuffer) {
 
 // ---------------------------------------------------------------- buttons, keyboard
 let toastTimer: number | undefined;
-function toast(msg: string) {
+function toast(msg: string, problem = true) {
   const el = $('#toast');
+  el.classList.toggle('info', !problem);
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(toastTimer);
@@ -1272,6 +1341,10 @@ function toast(msg: string) {
 
 const fileInput = $<HTMLInputElement>('#file-input');
 $('#btn-new').onclick = newProject;
+const openInput = $<HTMLInputElement>('#open-input');
+$('#btn-open').onclick = () => openInput.click();
+openInput.onchange = () => { const f = openInput.files?.[0]; openInput.value = ''; if (f) openProjectFile(f); };
+$('#btn-save').onclick = saveProjectFile;
 $('#btn-import').onclick = () => fileInput.click();
 fileInput.onchange = () => { importFiles([...(fileInput.files ?? [])]); fileInput.value = ''; };
 $<HTMLSelectElement>('#sel-size').onchange = e => {
@@ -1293,6 +1366,8 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === 'escape') closeMenu();
   if (e.ctrlKey || e.metaKey) {
+    if (k === 's') { e.preventDefault(); saveProjectFile(); }
+    if (k === 'o') { e.preventDefault(); openInput.click(); }
     if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
     if (k === 'y') { e.preventDefault(); restore(hIndex + 1); }
     return;
@@ -1328,6 +1403,7 @@ setPlayIcon();
     }
     W = saved.W || W; H = saved.H || H;
     sizeLocked = !!saved.sizeLocked;
+    if (typeof saved.fileName === 'string') fileName = saved.fileName;
     time = saved.time || 0;
   } else {
     addTrack('media');

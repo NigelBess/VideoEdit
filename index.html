@@ -8,7 +8,10 @@
 <body>
 <header id="topbar">
   <strong>Wryshot</strong> <span id="version" title="Version"></span>
-  <button id="btn-new" title="Clear the saved project and start over">New</button>
+  <button id="btn-new" title="Clear the project and start over">New</button>
+  <button id="btn-open" title="Open a project file (Ctrl+O), or drop one anywhere on the page">Open</button>
+  <input id="open-input" type="file" accept=".wryshot" hidden>
+  <button id="btn-save" title="Save the project and its media as one file (Ctrl+S)">Save</button>
   <button id="btn-import">Import media</button>
   <input id="file-input" type="file" accept="video/*,audio/*,image/*,.mkv,.mov" multiple hidden>
   <label class="inline">Canvas
