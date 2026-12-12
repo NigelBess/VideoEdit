@@ -22,6 +22,7 @@ const stage = $('#stage'), overlay = $('#overlay');
 const tlScroll = $('#tl-scroll'), tlInner = $('#tl-inner');
 const inspector = $('#inspector');
 const zoomInput = $<HTMLInputElement>('#zoom');
+const player = $('#player'), seekInput = $<HTMLInputElement>('#seek');
 const exportModal = $('#export-modal'), exportProgress = $<HTMLProgressElement>('#export-progress');
 
 // ---------------------------------------------------------------- state
@@ -37,6 +38,7 @@ const extraSel = new Set<string>();        // further clips added with Shift+cli
 let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
 let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
 let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
+let recording: { rec: MediaRecorder; start: number } | null = null; // microphone take in progress
 
 const timed = (c: Clip): c is AVClip => c.type === 'video' || c.type === 'audio';
 const mediaOf = (c: MediaClip) => media.get(c.mediaId)!;
@@ -203,7 +205,8 @@ function mediaType(f: File): Media['type'] | null {
   return null;
 }
 
-async function importFiles(files: File[]) {
+async function importFiles(files: File[]): Promise<Media[]> {
+  const added: Media[] = [];
   for (const f of files) {
     const type = mediaType(f);
     if (!type) { toast(`${f.name}: not a video, audio or image file`); continue; }
@@ -239,6 +242,7 @@ async function importFiles(files: File[]) {
       continue;
     }
     media.set(m.id, m);
+    added.push(m);
     const { url: _url, img: _img, ...rec } = m;
     mediaStore('readwrite', st => st.put({ ...rec, file: f, added: Date.now() + media.size }))
       .catch(() => toast(`${f.name}: no browser storage left, it won't survive a refresh`));
@@ -248,6 +252,7 @@ async function importFiles(files: File[]) {
     }
   }
   renderBin();
+  return added;
 }
 
 function renderBin() {
@@ -347,7 +352,7 @@ function deleteSelected() {
 /** Merge: link every selected clip (and whatever they were already merged with) into one group. */
 function mergeSelected() {
   const ids = selectedIds();
-  if (ids.length < 2) { toast('Shift+click a second clip, then press Merge'); return; }
+  if (ids.length < 2) { toast('Shift+click a second clip, then right-click one of them to merge'); return; }
   const link = newId('l');
   for (const id of ids) {
     const c = findClip(id)!.clip;
@@ -401,18 +406,27 @@ function seek(t: number) {
 function play() {
   if (playing) return;
   const end = projectEnd();
-  if (end <= 0) return;
-  if (time >= end - 0.01) time = 0;
+  if (!recording) { // a recording may run on an empty timeline, or past its end
+    if (end <= 0) return;
+    if (time >= end - 0.01) time = 0;
+  }
   ensureAudio();
   actx.resume();
   playing = true;
   playT0 = time;
   playWall0 = performance.now();
-  $('#btn-play').textContent = 'Pause';
+  setPlayIcon();
 }
 function pause() {
+  if (recording) { stopRecording(); return; } // a take ends when playback stops
   playing = false;
-  $('#btn-play').textContent = 'Play';
+  setPlayIcon();
+}
+
+function setPlayIcon() {
+  const btn = $('#btn-play');
+  btn.classList.toggle('playing', playing);
+  btn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
 }
 
 /** Drive every clip's media element toward where the playhead says it should be. */
@@ -480,7 +494,7 @@ function tick() {
   if (playing) {
     time = playT0 + (performance.now() - playWall0) / 1000;
     const end = projectEnd();
-    if (time >= end) {
+    if (time >= end && !recording) {
       time = end;
       pause();
       if (exporting) finishExport(false);
@@ -505,8 +519,8 @@ function setProjectSize(w: number, h: number) {
 }
 function fitStage() {
   const box = $('#preview').getBoundingClientRect();
-  const s = Math.min((box.width - 24) / W, (box.height - 24) / H);
-  stage.style.width = Math.max(10, W * s) + 'px';
+  const s = Math.min((box.width - 24) / W, (box.height - 24 - player.offsetHeight) / H);
+  player.style.width = stage.style.width = Math.max(10, W * s) + 'px';
   stage.style.height = Math.max(10, H * s) + 'px';
 }
 new ResizeObserver(fitStage).observe($('#preview'));
@@ -589,6 +603,12 @@ function clipName(c: Clip) {
   return name;
 }
 
+// The scrub bar under the video.
+let scrubbing = false;
+seekInput.addEventListener('pointerdown', () => { scrubbing = true; });
+seekInput.addEventListener('input', () => seek(+seekInput.value));
+seekInput.addEventListener('change', () => { scrubbing = false; seekInput.blur(); }); // hand the arrow keys back to the editor
+
 function renderTimeline() {
   const viewW = tlScroll.clientWidth - 130;
   const lenSec = Math.max(projectEnd() + 10, viewW / pps);
@@ -632,7 +652,12 @@ function updatePlayhead() {
   const x = 130 + time * pps;
   ph.style.left = x + 'px';
   $('#ph-knob').style.left = time * pps + 'px';
-  $('#time').textContent = `${fmt(time)} / ${fmt(projectEnd())}`;
+  const end = projectEnd();
+  $('#time').textContent = `${fmt(time)} / ${fmt(end)}`;
+  if (!scrubbing) { // the scrub bar follows the playhead, except while it is being dragged
+    seekInput.max = String(Math.max(end, time, 0.01));
+    seekInput.value = String(time);
+  }
   const sel = findClip(selectedId);
   overlay.classList.toggle('inactive', !(sel && isActive(sel.clip)));
   if (playing) { // keep the playhead in view
@@ -669,12 +694,7 @@ function shapesInspector(c: ShapesClip) {
 function renderInspector() {
   const f = findClip(selectedId);
   if (!f) {
-    inspector.innerHTML = `<h3>Shortcuts</h3><p class="hint">
-      <kbd>Space</kbd> play / pause<br><kbd>S</kbd> split at playhead<br><kbd>Del</kbd> delete clip<br>
-      <kbd>B</kbd> add blur<br><kbd>H</kbd> add highlight<br><kbd>Shift</kbd>+click select several<br><kbd>G</kbd> merge selected clips<br><kbd>U</kbd> demerge (detach audio / unlink)<br><kbd>&larr;</kbd> <kbd>&rarr;</kbd> step one frame<br>
-      <kbd>Home</kbd> <kbd>End</kbd> jump<br><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd> undo / redo<br>
-      <kbd>Ctrl</kbd>+wheel zoom timeline</p>
-      <p class="hint">Drag clips to move them between tracks, drag their edges to trim. Upper tracks cover lower ones.</p>`;
+    inspector.innerHTML = '';
     return;
   }
   const c = f.clip;
@@ -687,9 +707,9 @@ function renderInspector() {
     html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
   }
   const mates = linkMates(c).length;
-  if (mates) html += `<p class="hint">Merged with ${mates} other clip${mates > 1 ? 's' : ''}: they move, split and delete together. Demerge to separate them.</p>`;
-  else if (c.type === 'video' && !c.noAudio) html += `<p class="hint">Audio is merged into this clip. Demerge to split it off into its own clip.</p>`;
-  if (extraSel.size) html += `<p class="hint">${selectedIds().length} clips selected. Merge to link them.</p>`;
+  if (mates) html += `<p class="hint">Merged with ${mates} other clip${mates > 1 ? 's' : ''}: they move, split and delete together. Right-click the clip to unmerge.</p>`;
+  else if (c.type === 'video' && !c.noAudio) html += `<p class="hint">Right-click the clip to detach its audio into a clip of its own.</p>`;
+  if (extraSel.size) html += `<p class="hint">${selectedIds().length} clips selected. Right-click one to merge them.</p>`;
   inspector.innerHTML = html;
 }
 
@@ -871,6 +891,45 @@ tlInner.addEventListener('click', e => {
   changed();
 });
 
+// Right-clicking a clip offers what can be done to it right now, and nothing else.
+// Each entry shows its keyboard shortcut, which is how shortcuts get discovered.
+type MenuItem = [label: string, key: string, run: () => void];
+const menu = $('#menu');
+function openMenu(x: number, y: number, items: MenuItem[]) {
+  menu.innerHTML = '';
+  for (const [label, key, run] of items) {
+    const b = document.createElement('button');
+    b.innerHTML = `<span>${esc(label)}</span><kbd>${esc(key)}</kbd>`;
+    b.onclick = () => { closeMenu(); run(); };
+    menu.append(b);
+  }
+  menu.hidden = false;
+  menu.style.left = Math.min(x, innerWidth - menu.offsetWidth - 4) + 'px';
+  menu.style.top = Math.min(y, innerHeight - menu.offsetHeight - 4) + 'px';
+}
+function closeMenu() { menu.hidden = true; }
+window.addEventListener('pointerdown', e => { if (!menu.contains(e.target as Node)) closeMenu(); }, true);
+window.addEventListener('blur', closeMenu);
+tlScroll.addEventListener('scroll', closeMenu);
+
+tlInner.addEventListener('contextmenu', e => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>('.clip');
+  if (!el) return;
+  e.preventDefault();
+  const id = el.dataset.clip!;
+  if (!selectedIds().includes(id)) select(id); // right-clicking outside the selection acts on that clip alone
+  const c = findClip(id)!.clip, n = selectedIds().length;
+  const items: MenuItem[] = [];
+  const selLinks = selectedIds().map(i => findClip(i)!.clip.link);
+  const oneGroup = !!selLinks[0] && selLinks.every(l => l === selLinks[0]); // already merged with each other
+  if (n > 1 && !oneGroup) items.push([`Merge ${n} clips`, 'G', mergeSelected]);
+  if (selLinks.some(Boolean)) items.push(['Unmerge', 'U', demergeSelected]);
+  else if (n === 1 && c.type === 'video' && !c.noAudio) items.push(['Detach audio', 'U', demergeSelected]);
+  if (n === 1 && time > c.start + MIN_DUR && time < c.start + c.dur - MIN_DUR) items.push(['Split at playhead', 'S', splitAtPlayhead]);
+  items.push([n > 1 ? `Delete ${n} clips` : 'Delete', 'Del', deleteSelected]);
+  openMenu(e.clientX, e.clientY, items);
+});
+
 function setZoom(v: number) {
   zoomInput.value = String(v);
   pps = 2 * Math.pow(200, v / 100); // 2 .. 400 px per second
@@ -911,6 +970,7 @@ async function exportVideo() {
   const end = projectEnd();
   if (end <= 0) { toast('Nothing on the timeline to export'); return; }
   if (!window.MediaRecorder) { toast('This browser has no MediaRecorder'); return; }
+  if (recording) stopRecording();
   const mime = ['video/mp4;codecs="avc1.640033,mp4a.40.2"', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
     .find(t => MediaRecorder.isTypeSupported(t));
   if (!mime) { toast('No supported recording format'); return; }
@@ -966,6 +1026,82 @@ function finishExport(cancelled: boolean) {
   ex.rec.stop();
 }
 
+// ---------------------------------------------------------------- microphone recording
+// Recording plays the timeline from the playhead, so you can talk over what you see and hear,
+// and drops the take onto an audio track where it started.
+let micPending = false;
+async function startRecording() {
+  if (recording || micPending || exporting) return;
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { toast("This browser can't record audio"); return; }
+  micPending = true;
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast('No microphone available. Allow microphone access for this page and try again.');
+    return;
+  } finally { micPending = false; }
+  ensureAudio();
+  const rec = new MediaRecorder(stream);
+  const chunks: Blob[] = [];
+  const take = { rec, start: time };
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    const n = [...media.values()].filter(m => m.name.startsWith('Recording ')).length + 1;
+    const blob = new Blob(chunks, { type: rec.mimeType });
+    let file: File;
+    try {
+      // What MediaRecorder writes has no length or seek index, which makes trimming and scrubbing
+      // unreliable, so the take is kept as a plain WAV instead.
+      file = new File([encodeWav(await actx.decodeAudioData(await blob.arrayBuffer()))], `Recording ${n}.wav`, { type: 'audio/wav' });
+    } catch {
+      file = new File([blob], `Recording ${n}.webm`, { type: blob.type || 'audio/webm' });
+    }
+    const [m] = await importFiles([file]);
+    if (!m) return;
+    if (m.duration < MIN_DUR) { toast('That recording was too short to keep'); return; }
+    const probe: Clip = { id: '', type: 'audio', mediaId: m.id, start: take.start, dur: m.duration, in: 0, volume: 1 };
+    const track = [...state.tracks].reverse().find(tr => tr.kind === 'media' && tr.name.startsWith('Audio') && !overlaps(tr, probe, probe.start))
+      || addTrack('media', true);
+    addClip(m, track, take.start);
+  };
+  rec.start();
+  recording = take;
+  const btn = $('#btn-record');
+  btn.textContent = 'Stop recording';
+  btn.classList.add('on');
+  play();
+}
+function stopRecording() {
+  const take = recording;
+  if (!take) return;
+  recording = null;
+  const btn = $('#btn-record');
+  btn.textContent = 'Record';
+  btn.classList.remove('on');
+  pause();
+  take.rec.stop();
+}
+
+/** 16-bit PCM WAV of a decoded take. */
+function encodeWav(buf: AudioBuffer) {
+  const ch = Math.min(2, buf.numberOfChannels), n = buf.length;
+  const view = new DataView(new ArrayBuffer(44 + n * ch * 2));
+  const text = (at: number, s: string) => { for (let i = 0; i < s.length; i++) view.setUint8(at + i, s.charCodeAt(i)); };
+  text(0, 'RIFF'); view.setUint32(4, 36 + n * ch * 2, true); text(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, ch, true);
+  view.setUint32(24, buf.sampleRate, true); view.setUint32(28, buf.sampleRate * ch * 2, true);
+  view.setUint16(32, ch * 2, true); view.setUint16(34, 16, true);
+  text(36, 'data'); view.setUint32(40, n * ch * 2, true);
+  const data = Array.from({ length: ch }, (_, c) => buf.getChannelData(c));
+  for (let i = 0, at = 44; i < n; i++) for (let c = 0; c < ch; c++, at += 2) {
+    const v = clamp(data[c][i], -1, 1);
+    view.setInt16(at, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+  }
+  return view.buffer;
+}
+
 // ---------------------------------------------------------------- buttons, keyboard
 let toastTimer: number | undefined;
 function toast(msg: string) {
@@ -990,25 +1126,26 @@ $('#btn-redo').onclick = () => restore(hIndex + 1);
 $('#btn-export').onclick = exportVideo;
 $('#btn-cancel-export').onclick = () => finishExport(true);
 $('#btn-play').onclick = () => (playing ? pause() : play());
+$('#btn-record').onclick = () => (recording ? stopRecording() : startRecording());
 $('#btn-split').onclick = splitAtPlayhead;
 $('#btn-delete').onclick = deleteSelected;
 $('#btn-blur').onclick = () => addShapes('blur');
 $('#btn-highlight').onclick = () => addShapes('highlight');
 $('#btn-solid').onclick = () => addShapes('solid');
-$('#btn-merge').onclick = mergeSelected;
-$('#btn-demerge').onclick = demergeSelected;
 $('#btn-track').onclick = () => { addTrack('media'); changed(); };
 
 document.addEventListener('keydown', e => {
   if (exporting || !exportModal.hidden) return;
   if ((e.target as HTMLElement).matches('input[type=number], input[type=text], select')) return;
   const k = e.key.toLowerCase();
+  if (k === 'escape') closeMenu();
   if (e.ctrlKey || e.metaKey) {
     if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
     if (k === 'y') { e.preventDefault(); restore(hIndex + 1); }
     return;
   }
   if (k === ' ') { e.preventDefault(); playing ? pause() : play(); }
+  else if (k === 'r') recording ? stopRecording() : startRecording();
   else if (k === 's') splitAtPlayhead();
   else if (k === 'b') addShapes('blur');
   else if (k === 'h') addShapes('highlight');
