@@ -20,7 +20,11 @@ A video editor that runs entirely in the browser. [README.md](README.md) covers 
 ## Rules that are not about design
 
 - **Pushing to `master` deploys to production.** Don't push without being asked.
-- **Every change bumps the version** in [package.json](package.json), following semver: patch for a fix, minor for something new, major for a change that breaks saved projects or habits. It is shown beside the name at the top of the page, so the owner can tell what is live.
+- **The version must be ahead of what is live whenever the code is.** The version in [package.json](package.json) is shown beside the name at the top of the page, so the owner can tell what is live. Every time you change the app, check the last pushed version with `git fetch origin && git show origin/master:package.json` and compare:
+  - If the local version is the same as the pushed one, a change has been made since the last pushed version: increment it now, as part of the same change. Don't wait to be asked, and don't leave it for the commit.
+  - If the local version is already ahead, it has been incremented for this batch of work. Leave it, unless your change is bigger than the increment already made (a patch bump followed by a new feature becomes a minor bump).
+  - Follow semver: patch for a fix, minor for something new, major for a change that breaks saved projects or habits.
+  - The owner commits and pushes themselves, often between your changes, so check every time; never assume nothing has been pushed since you last looked.
 - The page loads the built `dist/app.js`, so run `npm run build` (or `npm run watch`) after changing `src/`.
 
 ## Checking your work

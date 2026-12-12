@@ -1390,6 +1390,12 @@ $('#btn-play').onclick = () => (playing ? pause() : play());
 $('#btn-split').onclick = splitAtPlayhead;
 $('#btn-delete').onclick = deleteSelected;
 
+/** The nearest clip start or end after (dir 1) or before (dir -1) the playhead; the playhead's own time if there is none. */
+function clipEdge(dir: 1 | -1) {
+  const edges = allClips().flatMap(({ clip: c }) => [c.start, c.start + c.dur]).filter(t => (t - time) * dir > 1e-3);
+  return edges.length ? (dir > 0 ? Math.min(...edges) : Math.max(...edges)) : time;
+}
+
 document.addEventListener('keydown', e => {
   if (exporting || !exportModal.hidden) return;
   if ((e.target as HTMLElement).matches('input[type=number], input[type=text], select')) return;
@@ -1410,8 +1416,8 @@ document.addEventListener('keydown', e => {
   else if (k === 'g') mergeSelected();
   else if (k === 'u') demergeSelected();
   else if (k === 'delete' || k === 'backspace') deleteSelected();
-  else if (k === 'arrowleft') { e.preventDefault(); seek(time - 1 / FPS); }
-  else if (k === 'arrowright') { e.preventDefault(); seek(time + 1 / FPS); }
+  else if (k === 'arrowleft') { e.preventDefault(); seek(e.shiftKey ? clipEdge(-1) : time - 1 / FPS); }
+  else if (k === 'arrowright') { e.preventDefault(); seek(e.shiftKey ? clipEdge(1) : time + 1 / FPS); }
   else if (k === 'home') seek(0);
   else if (k === 'end') seek(projectEnd());
 });
