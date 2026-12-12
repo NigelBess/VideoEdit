@@ -1124,34 +1124,40 @@ function startMove(e: PointerEvent, id: string) {
  */
 let liftedTrack: string | null = null; // the track being moved up or down
 function startTrackDrag(e: PointerEvent, tr: Track) {
-  const x0 = e.clientX, y0 = e.clientY;
+  const x0 = e.clientX;
   const starts = new Map(tr.clips.map(c => [c, c.start]));
-  const own = new Set(tr.clips);
+  const own_ = new Set(tr.clips);
   const first = Math.min(...starts.values());
-  let mode: 'slide' | 'reorder' | null = null; // settled by which way the drag sets off
+  let mode: 'slide' | 'reorder' | null = null;
   drag(ev => {
-    const dx = ev.clientX - x0, dy = ev.clientY - y0;
-    if (!mode) {
-      if (Math.hypot(dx, dy) < 5) return;
-      mode = Math.abs(dx) > Math.abs(dy) ? 'slide' : 'reorder';
-      if (mode === 'reorder') liftedTrack = tr.id;
+    // Which of the two this drag is depends on where the pointer is, not on how it set off (a hand
+    // never moves perfectly straight): once it leaves the track's own row the track is being moved
+    // up or down; while it stays in the row, travelling sideways slides the clips.
+    const rows = [...tlInner.querySelectorAll<HTMLElement>('.row.track')];
+    const from = state.tracks.indexOf(tr);
+    const own = rows[from]?.getBoundingClientRect();
+    if (!own) return;
+    const outside = ev.clientY < own.top || ev.clientY >= own.bottom;
+    if (outside && mode !== 'reorder') {
+      mode = 'reorder';
+      liftedTrack = tr.id;
+      for (const [c, s] of starts) c.start = s; // undo any sliding done on the way out of the row
     }
-    if (mode === 'slide') {
+    if (mode === 'reorder') {
+      if (outside) { // the track takes the place of whichever row the pointer is over
+        let to = rows.findIndex(r => ev.clientY < r.getBoundingClientRect().bottom);
+        if (to < 0) to = rows.length - 1;
+        state.tracks.splice(from, 1);
+        state.tracks.splice(to, 0, tr);
+      }
+    } else if (mode === 'slide' || Math.abs(ev.clientX - x0) >= 8) {
+      mode = 'slide';
       if (!tr.clips.length) return;
-      let d = Math.max(-first, dx / pps); // nothing can start before 0
-      d += snapDelta([...starts].flatMap(([c, s]) => [s + d, s + d + c.dur]), own);
+      let d = Math.max(-first, (ev.clientX - x0) / pps); // nothing can start before 0
+      d += snapDelta([...starts].flatMap(([c, s]) => [s + d, s + d + c.dur]), own_);
       d = Math.max(-first, d);
       for (const [c, s] of starts) c.start = s + d;
-    } else {
-      // the track takes the place of whichever row the pointer is over
-      const rows = [...tlInner.querySelectorAll<HTMLElement>('.row.track')];
-      let to = rows.findIndex(r => ev.clientY < r.getBoundingClientRect().bottom);
-      if (to < 0) to = rows.length - 1;
-      const from = state.tracks.indexOf(tr);
-      if (to === from) return;
-      state.tracks.splice(from, 1);
-      state.tracks.splice(to, 0, tr);
-    }
+    } else return;
     renderTimeline();
   }, () => {
     liftedTrack = null;
