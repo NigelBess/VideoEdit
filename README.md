@@ -1,4 +1,4 @@
-# Video Editor
+# Wryshot
 
 A video editor that runs entirely in the browser: imported media, the project and the export never leave your machine.
 

@@ -1,4 +1,5 @@
 import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
+import { version } from '../package.json';
 import type { AVClip, Clip, EffectKind, Media, MediaClip, Shape, ShapeKind, ShapesClip, Track } from './types';
 
 // ---------------------------------------------------------------- basics
@@ -1046,8 +1047,15 @@ async function startRecording() {
   const chunks: Blob[] = [];
   const take = { rec, start: time };
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstart = () => { take.start = time; }; // the microphone opens a moment after it is asked to
   rec.onstop = async () => {
     stream.getTracks().forEach(t => t.stop());
+    try { await saveTake(); } finally {
+      // the playhead ran on while the recorder was shutting down; bring it back to the end of the timeline
+      if (!playing && time > projectEnd()) seek(projectEnd());
+    }
+  };
+  const saveTake = async () => {
     const n = [...media.values()].filter(m => m.name.startsWith('Recording ')).length + 1;
     const blob = new Blob(chunks, { type: rec.mimeType });
     let file: File;
@@ -1157,6 +1165,8 @@ document.addEventListener('keydown', e => {
   else if (k === 'home') seek(0);
   else if (k === 'end') seek(projectEnd());
 });
+
+$('#version').textContent = 'v' + version;
 
 // ---------------------------------------------------------------- boot
 (async function boot() {

@@ -1,5 +1,6 @@
 {
-  "name": "videoedit",
+  "name": "wryshot",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "build": "esbuild src/app.ts --bundle --format=iife --target=es2020 --sourcemap --outfile=dist/app.js",

@@ -19,6 +19,7 @@ A video editor that runs entirely in the browser. [README.md](README.md) covers 
 ## Rules that are not about design
 
 - **Pushing to `master` deploys to production.** Don't push without being asked.
+- **Every change bumps the version** in [package.json](package.json), following semver: patch for a fix, minor for something new, major for a change that breaks saved projects or habits. It is shown beside the name at the top of the page, so the owner can tell what is live.
 - The page loads the built `dist/app.js`, so run `npm run build` (or `npm run watch`) after changing `src/`.
 
 ## Checking your work
