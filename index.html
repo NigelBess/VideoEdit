@@ -34,11 +34,7 @@
   <section id="preview">
     <div id="stage">
       <canvas id="canvas"></canvas>
-      <div id="overlay">
-        <div id="blur-box">
-          <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
-        </div>
-      </div>
+      <div id="overlay"></div>
     </div>
   </section>
   <aside id="inspector"></aside>
@@ -53,7 +49,9 @@
   <button id="btn-merge" title="Link the selected clips so they move, split and delete together (Shift+click to select several, G)">Merge</button>
   <button id="btn-demerge" title="Detach a video clip's audio into its own clip, or unlink merged clips (U)">Demerge</button>
   <span class="sep"></span>
-  <button id="btn-blur" title="Add a blur region at the playhead (B)">+ Blur region</button>
+  <button id="btn-blur" title="Add shapes that blur what they cover, at the playhead (B)">+ Blur</button>
+  <button id="btn-highlight" title="Add shapes that stay untouched while everything around them is darkened, at the playhead (H)">+ Highlight</button>
+  <button id="btn-solid" title="Add solid colour shapes at the playhead">+ Solid</button>
   <button id="btn-track">+ Video track</button>
   <span class="spacer"></span>
   <label class="inline">Zoom <input id="zoom" type="range" min="0" max="100" value="60"></label>
@@ -71,6 +69,6 @@
 </div>
 <div id="toast" hidden></div>
 
-<script src="app.js"></script>
+<script src="dist/app.js"></script>
 </body>
 </html>

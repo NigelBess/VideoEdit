@@ -1,11 +1,13 @@
-'use strict';
+import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
+import type { AVClip, Clip, EffectKind, Media, MediaClip, Shape, ShapeKind, ShapesClip, Track } from './types';
 
 // ---------------------------------------------------------------- basics
-const $ = s => document.querySelector(s);
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const newId = p => p + Math.random().toString(36).slice(2, 10);
-const fmt = t => {
+const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const esc = (s: unknown) => String(s).replace(/[&<>"]/g, c => ESC[c]);
+const newId = (p: string) => p + Math.random().toString(36).slice(2, 10);
+const fmt = (t: number) => {
   const m = Math.floor(t / 60), s = t - m * 60;
   return `${m}:${s.toFixed(2).padStart(5, '0')}`;
 };
@@ -14,40 +16,43 @@ const FPS = 30;
 const MIN_DUR = 0.1;
 const EPS = 1e-6;
 
-const canvas = $('#canvas');
-const ctx = canvas.getContext('2d');
-const tmpCanvas = document.createElement('canvas');
-const tmpCtx = tmpCanvas.getContext('2d');
-const stage = $('#stage'), overlay = $('#overlay'), blurBox = $('#blur-box');
+const canvas = $<HTMLCanvasElement>('#canvas');
+const ctx = canvas.getContext('2d')!;
+const stage = $('#stage'), overlay = $('#overlay');
 const tlScroll = $('#tl-scroll'), tlInner = $('#tl-inner');
 const inspector = $('#inspector');
+const zoomInput = $<HTMLInputElement>('#zoom');
+const exportModal = $('#export-modal'), exportProgress = $<HTMLProgressElement>('#export-progress');
 
 // ---------------------------------------------------------------- state
-// media: imported source files. state.tracks: the edit (this is what undo snapshots).
-// Track: {id, kind:'media'|'fx', name, muted, hidden, clips:[]}   (index 0 = top layer)
-// Clip:  {id, type:'video'|'audio'|'image'|'blur', start, dur,
-//         mediaId, in, volume,            // media clips ("in" = offset into the source)
-//         noAudio,                        // video clip whose audio was detached into its own clip
-//         link,                           // clips sharing a link id are merged: they move/split/delete together
-//         rect:{x,y,w,h}, strength}       // blur clips (rect is normalized 0..1)
-const media = new Map();
-const state = { tracks: [] };
+// media: imported source files. state.tracks: the edit (this is what undo snapshots); see types.ts.
+interface Found { clip: Clip; track: Track }
+const media = new Map<string, Media>();
+const state: { tracks: Track[] } = { tracks: [] };
 let W = 1920, H = 1080, sizeLocked = false;
 let time = 0, playing = false, playT0 = 0, playWall0 = 0;
-let pps = 60;               // timeline zoom: pixels per second
-let selectedId = null;       // primary selection (inspector, blur box)
-const extraSel = new Set();  // further clips added with Shift+click
-let exporting = null;
+let pps = 60;                              // timeline zoom: pixels per second
+let selectedId: string | null = null;      // primary selection (inspector, shape boxes)
+const extraSel = new Set<string>();        // further clips added with Shift+click
+let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
+let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
+let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
 
-const timed = c => c.type === 'video' || c.type === 'audio';
-const allClips = () => state.tracks.flatMap(track => track.clips.map(clip => ({ clip, track })));
-const findClip = id => allClips().find(f => f.clip.id === id);
+const timed = (c: Clip): c is AVClip => c.type === 'video' || c.type === 'audio';
+const mediaOf = (c: MediaClip) => media.get(c.mediaId)!;
+const allClips = (): Found[] => state.tracks.flatMap(track => track.clips.map(clip => ({ clip, track })));
+const findClip = (id: string | null) => allClips().find(f => f.clip.id === id);
 const projectEnd = () => Math.max(0, ...allClips().map(f => f.clip.start + f.clip.dur));
-const isActive = c => time >= c.start && time < c.start + c.dur;
-const selectedIds = () => [...new Set([selectedId, ...extraSel])].filter(id => id && findClip(id));
-const linkMates = c => (c.link ? allClips().filter(f => f.clip.link === c.link && f.clip !== c) : []);
+const isActive = (c: Clip) => time >= c.start && time < c.start + c.dur;
+const selectedIds = () => [...new Set([selectedId, ...extraSel])].filter((id): id is string => !!id && !!findClip(id));
+const linkMates = (c: Clip) => (c.link ? allClips().filter(f => f.clip.link === c.link && f.clip !== c) : []);
+/** The selected clip, if it is a shapes clip. */
+const selectedShapes = (): ShapesClip | null => {
+  const c = findClip(selectedId)?.clip;
+  return c && c.type === 'shapes' ? c : null;
+};
 function normalizeLinks() { // a link held by a single clip means nothing
-  const count = {};
+  const count: Record<string, number> = {};
   for (const { clip } of allClips()) if (clip.link) count[clip.link] = (count[clip.link] || 0) + 1;
   for (const { clip } of allClips()) if (clip.link && count[clip.link] < 2) delete clip.link;
 }
@@ -60,18 +65,18 @@ let resetting = false;
 function saveProject() {
   if (resetting) return;
   try {
-    localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: state.tracks, W, H, sizeLocked, time, zoom: +$('#zoom').value }));
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ tracks: state.tracks, W, H, sizeLocked, time, zoom: +zoomInput.value }));
   } catch (err) { console.warn('could not save project', err); }
 }
 window.addEventListener('pagehide', saveProject); // catches playhead / zoom changes
 
-const dbReady = new Promise((res, rej) => {
+const dbReady = new Promise<IDBDatabase>((res, rej) => {
   const rq = indexedDB.open('videoedit', 1);
   rq.onupgradeneeded = () => rq.result.createObjectStore('media', { keyPath: 'id' });
   rq.onsuccess = () => res(rq.result);
   rq.onerror = () => rej(rq.error);
 });
-async function mediaStore(mode, fn) {
+async function mediaStore<T>(mode: IDBTransactionMode, fn: (st: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const db = await dbReady;
   return new Promise((res, rej) => {
     const tx = db.transaction('media', mode);
@@ -80,18 +85,19 @@ async function mediaStore(mode, fn) {
     tx.onerror = tx.onabort = () => rej(tx.error);
   });
 }
+type MediaRecord = Omit<Media, 'url' | 'img'> & { file: File; added: number };
 async function loadSavedMedia() {
-  let recs = [];
+  let recs: MediaRecord[] = [];
   try {
     // never let a stuck database keep the editor from starting
     recs = await Promise.race([
-      mediaStore('readonly', st => st.getAll()),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 5000)),
+      mediaStore<MediaRecord[]>('readonly', st => st.getAll()),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timed out')), 5000)),
     ]);
   } catch (err) { console.warn('could not read saved media', err); }
   recs.sort((a, b) => a.added - b.added);
-  for (const { file, added, ...m } of recs) {
-    m.url = URL.createObjectURL(file);
+  for (const { file, added, ...rec } of recs) {
+    const m: Media = { ...rec, url: URL.createObjectURL(file) };
     if (m.type === 'image') {
       m.img = new Image();
       m.img.src = m.url;
@@ -108,8 +114,21 @@ async function newProject() {
   location.reload();
 }
 
+/** Bring a saved project up to the current model: "fx" tracks of single-rectangle blur clips became shapes tracks. */
+function migrateTracks(tracks: any[]): Track[] {
+  for (const tr of tracks) {
+    if (tr.kind === 'fx') tr.kind = 'shapes';
+    tr.clips = (tr.clips || []).map((c: any) => {
+      if (c.type !== 'blur') return c;
+      const { rect, ...rest } = c;
+      return { ...rest, type: 'shapes', effect: 'blur', shapes: [{ id: newId('s'), kind: 'rect', ...rect }] };
+    });
+  }
+  return tracks;
+}
+
 // ---------------------------------------------------------------- undo
-const history = [];
+const history: string[] = [];
 let hIndex = -1;
 function commit() {
   history.splice(hIndex + 1);
@@ -117,7 +136,7 @@ function commit() {
   hIndex = history.length - 1;
   saveProject();
 }
-function restore(i) {
+function restore(i: number) {
   if (i < 0 || i >= history.length) return;
   hIndex = i;
   state.tracks = JSON.parse(history[i]);
@@ -135,7 +154,7 @@ function changed() {
 }
 
 // ---------------------------------------------------------------- audio graph + per-clip media elements
-let actx, master, streamDest;
+let actx: AudioContext, master: GainNode, streamDest: MediaStreamAudioDestinationNode;
 function ensureAudio() {
   if (actx) return;
   actx = new AudioContext();
@@ -146,9 +165,10 @@ function ensureAudio() {
 }
 
 // Every video/audio clip owns its own element so cuts can be pre-seeked and play back seamlessly.
-const clipEls = new Map(); // clipId -> {el, src, gain}
+interface ClipEl { el: HTMLVideoElement | HTMLAudioElement; src: MediaElementAudioSourceNode; gain: GainNode }
+const clipEls = new Map<string, ClipEl>();
 function syncElements() {
-  const live = new Set();
+  const live = new Set<string>();
   for (const { clip } of allClips()) {
     if (!timed(clip)) continue;
     live.add(clip.id);
@@ -156,7 +176,7 @@ function syncElements() {
     ensureAudio();
     const el = document.createElement(clip.type);
     el.preload = 'auto';
-    el.src = media.get(clip.mediaId).url;
+    el.src = mediaOf(clip).url;
     el.currentTime = clip.in;
     const src = actx.createMediaElementSource(el);
     const gain = actx.createGain();
@@ -176,19 +196,19 @@ function syncElements() {
 }
 
 // ---------------------------------------------------------------- import
-function mediaType(f) {
+function mediaType(f: File): Media['type'] | null {
   const t = f.type.split('/')[0];
   if (t === 'video' || t === 'audio' || t === 'image') return t;
   if (/\.(mkv|mov|mp4|webm|m4v)$/i.test(f.name)) return 'video';
   return null;
 }
 
-async function importFiles(files) {
+async function importFiles(files: File[]) {
   for (const f of files) {
     const type = mediaType(f);
     if (!type) { toast(`${f.name}: not a video, audio or image file`); continue; }
     const url = URL.createObjectURL(f);
-    const m = { id: newId('m'), name: f.name, type, url, duration: 5, width: 0, height: 0 };
+    const m: Media = { id: newId('m'), name: f.name, type, url, duration: 5, width: 0, height: 0 };
     try {
       if (type === 'image') {
         const img = new Image();
@@ -202,14 +222,15 @@ async function importFiles(files) {
         await new Promise((res, rej) => { el.onloadedmetadata = res; el.onerror = () => rej(new Error('unsupported')); });
         if (!isFinite(el.duration)) {
           // Recordings made by MediaRecorder have no duration header; seeking far ahead makes the browser work it out.
-          await new Promise(res => {
+          await new Promise<void>(res => {
             el.ontimeupdate = () => { if (isFinite(el.duration)) res(); };
             el.currentTime = 1e9;
             setTimeout(res, 4000);
           });
         }
         if (!isFinite(el.duration)) throw new Error('unknown duration');
-        m.duration = el.duration; m.width = el.videoWidth || 0; m.height = el.videoHeight || 0;
+        m.duration = el.duration;
+        if (el instanceof HTMLVideoElement) { m.width = el.videoWidth; m.height = el.videoHeight; }
         el.removeAttribute('src'); el.load();
       }
     } catch (err) {
@@ -240,21 +261,21 @@ function renderBin() {
 }
 
 // ---------------------------------------------------------------- edit operations
-function addTrack(kind, audio) {
-  const label = kind === 'fx' ? 'Blur ' : audio ? 'Audio ' : 'Video ';
+function addTrack(kind: Track['kind'], audio = false): Track {
+  const label = kind === 'shapes' ? 'Shapes ' : audio ? 'Audio ' : 'Video ';
   const n = state.tracks.filter(t => t.name.startsWith(label)).length + 1;
-  const track = { id: newId('t'), kind, name: label + n, muted: false, hidden: false, clips: [] };
-  // fx tracks stay on top; a new video track goes above the existing video tracks; audio goes to the bottom
-  const at = kind === 'fx' ? 0 : audio ? state.tracks.length : state.tracks.filter(t => t.kind === 'fx').length;
+  const track: Track = { id: newId('t'), kind, name: label + n, muted: false, hidden: false, clips: [] };
+  // shapes tracks stay on top; a new video track goes above the existing video tracks; audio goes to the bottom
+  const at = kind === 'shapes' ? 0 : audio ? state.tracks.length : state.tracks.filter(t => t.kind === 'shapes').length;
   state.tracks.splice(at, 0, track);
   return track;
 }
 
-const overlaps = (track, clip, start, ignore) =>
+const overlaps = (track: Track, clip: Clip, start: number, ignore?: Set<Clip>) =>
   track.clips.some(o => o !== clip && !(ignore && ignore.has(o)) && start < o.start + o.dur - EPS && start + clip.dur > o.start + EPS);
 
 /** Nearest start time to `desired` at which `clip` fits on `track` without overlapping. */
-function resolve(track, clip, desired) {
+function resolve(track: Track, clip: Clip, desired: number) {
   const others = track.clips.filter(o => o !== clip);
   const candidates = [desired, ...others.map(o => o.start + o.dur), ...others.map(o => o.start - clip.dur)]
     .filter(s => s >= -EPS && !overlaps(track, clip, s));
@@ -262,9 +283,9 @@ function resolve(track, clip, desired) {
   return Math.max(0, candidates[0]);
 }
 
-function addClip(m, track, t) {
+function addClip(m: Media, track?: Track, t?: number) {
   if (!track || track.kind !== 'media') track = [...state.tracks].reverse().find(tr => tr.kind === 'media') || addTrack('media');
-  const c = { id: newId('c'), type: m.type, mediaId: m.id, start: 0, dur: m.type === 'image' ? 5 : m.duration, in: 0, volume: 1 };
+  const c: MediaClip = { id: newId('c'), type: m.type, mediaId: m.id, start: 0, dur: m.type === 'image' ? 5 : m.duration, in: 0, volume: 1 };
   const desired = t ?? Math.max(0, ...track.clips.map(o => o.start + o.dur));
   c.start = resolve(track, c, Math.max(0, desired));
   track.clips.push(c);
@@ -272,11 +293,16 @@ function addClip(m, track, t) {
   changed();
 }
 
-function addBlur() {
-  const c = { id: newId('c'), type: 'blur', start: time, dur: 3, rect: { x: 0.35, y: 0.35, w: 0.3, h: 0.3 }, strength: 30 };
-  const track = state.tracks.find(tr => tr.kind === 'fx' && !overlaps(tr, c, c.start)) || addTrack('fx');
+/** Add a blur / highlight / solid clip at the playhead, holding one shape to start with. */
+function addShapes(effect: EffectKind) {
+  drawKind = EFFECTS[effect].firstShape;
+  const shape = newShape(newId('s'), drawKind, W, H);
+  const c = newShapesClip(newId('c'), effect, time, shape);
+  const track = state.tracks.find(tr => tr.kind === 'shapes' && !overlaps(tr, c, c.start)) || addTrack('shapes');
   track.clips.push(c);
   selectedId = c.id;
+  selectedShapeId = shape.id;
+  extraSel.clear();
   changed();
 }
 
@@ -287,14 +313,14 @@ function splitAtPlayhead() {
   const targets = new Set(sel.length ? sel : hits);
   if (!targets.size) return;
   for (const t of [...targets]) for (const h of hits) if (t.clip.link && h.clip.link === t.clip.link) targets.add(h);
-  const relink = new Map(); // the right-hand halves of a merged group form a new merged group
+  const relink = new Map<string, string>(); // the right-hand halves of a merged group form a new merged group
   for (const { clip: c, track } of targets) {
     const left = time - c.start;
-    const right = JSON.parse(JSON.stringify(c));
+    const right: Clip = JSON.parse(JSON.stringify(c));
     right.id = newId('c');
     right.start = time;
     right.dur = c.dur - left;
-    if (timed(c)) right.in = c.in + left;
+    if (timed(c) && timed(right)) right.in = c.in + left;
     if (c.link) {
       if (!relink.has(c.link)) relink.set(c.link, newId('l'));
       right.link = relink.get(c.link);
@@ -306,10 +332,10 @@ function splitAtPlayhead() {
 }
 
 function deleteSelected() {
-  const ids = new Set();
+  const ids = new Set<string>();
   for (const id of selectedIds()) {
     ids.add(id);
-    for (const m of linkMates(findClip(id).clip)) ids.add(m.clip.id);
+    for (const m of linkMates(findClip(id)!.clip)) ids.add(m.clip.id);
   }
   if (!ids.size) return;
   for (const tr of state.tracks) tr.clips = tr.clips.filter(c => !ids.has(c.id));
@@ -324,7 +350,7 @@ function mergeSelected() {
   if (ids.length < 2) { toast('Shift+click a second clip, then press Merge'); return; }
   const link = newId('l');
   for (const id of ids) {
-    const c = findClip(id).clip;
+    const c = findClip(id)!.clip;
     for (const m of linkMates(c)) m.clip.link = link;
     c.link = link;
   }
@@ -333,7 +359,7 @@ function mergeSelected() {
 
 /** Demerge: unlink merged clips; on an unmerged video clip, detach its audio into a clip of its own. */
 function demergeSelected() {
-  const sel = selectedIds().map(findClip);
+  const sel = selectedIds().map(id => findClip(id)!);
   const links = new Set(sel.map(f => f.clip.link).filter(Boolean));
   if (links.size) {
     for (const { clip } of allClips()) if (links.has(clip.link)) delete clip.link;
@@ -343,7 +369,7 @@ function demergeSelected() {
   let done = false;
   for (const { clip: c, track } of sel) {
     if (c.type !== 'video' || c.noAudio) continue;
-    const a = { id: newId('c'), type: 'audio', mediaId: c.mediaId, start: c.start, dur: c.dur, in: c.in, volume: c.volume };
+    const a: MediaClip = { id: newId('c'), type: 'audio', mediaId: c.mediaId, start: c.start, dur: c.dur, in: c.in, volume: c.volume };
     const dest = state.tracks.slice(state.tracks.indexOf(track) + 1).find(t => t.kind === 'media' && !overlaps(t, a, a.start))
       || addTrack('media', true);
     dest.clips.push(a);
@@ -354,7 +380,7 @@ function demergeSelected() {
   else toast('Select a video clip that still has its audio, or merged clips');
 }
 
-function select(id, add) {
+function select(id: string | null, add = false) {
   if (add && id && selectedId && id !== selectedId) {
     extraSel.add(selectedId);
     extraSel.delete(id);
@@ -368,7 +394,7 @@ function select(id, add) {
 }
 
 // ---------------------------------------------------------------- playback
-function seek(t) {
+function seek(t: number) {
   time = Math.max(0, t);
   if (playing) { playT0 = time; playWall0 = performance.now(); }
 }
@@ -393,7 +419,7 @@ function pause() {
 function syncMedia() {
   for (const { clip: c, track } of allClips()) {
     const o = clipEls.get(c.id);
-    if (!o) continue;
+    if (!o || !timed(c)) continue;
     const el = o.el;
     const active = isActive(c);
     const want = c.in + (time - c.start);
@@ -422,61 +448,32 @@ function syncMedia() {
 function draw() {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
+  // bottom track first, so upper tracks cover lower ones
   for (let i = state.tracks.length - 1; i >= 0; i--) {
     const tr = state.tracks[i];
     if (tr.kind !== 'media' || tr.hidden) continue;
     for (const c of tr.clips) {
       if (!isActive(c)) continue;
-      let src, sw, sh;
+      let src: CanvasImageSource, sw: number, sh: number;
       if (c.type === 'video') {
-        const o = clipEls.get(c.id);
-        if (!o || o.el.readyState < 1 || !o.el.videoWidth) continue;
-        src = o.el; sw = src.videoWidth; sh = src.videoHeight;
+        const el = clipEls.get(c.id)?.el;
+        if (!(el instanceof HTMLVideoElement) || el.readyState < 1 || !el.videoWidth) continue;
+        src = el; sw = el.videoWidth; sh = el.videoHeight;
       } else if (c.type === 'image') {
-        const m = media.get(c.mediaId);
+        const m = mediaOf(c);
+        if (!m.img) continue;
         src = m.img; sw = m.width; sh = m.height;
       } else continue;
       const s = Math.min(W / sw, H / sh);
       ctx.drawImage(src, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
     }
   }
-  for (const tr of state.tracks) {
-    if (tr.kind !== 'fx' || tr.hidden) continue;
-    for (const c of tr.clips) if (isActive(c)) drawBlur(c);
+  const surface = { ctx, canvas, W, H };
+  for (let i = state.tracks.length - 1; i >= 0; i--) {
+    const tr = state.tracks[i];
+    if (tr.kind !== 'shapes' || tr.hidden) continue;
+    for (const c of tr.clips) if (c.type === 'shapes' && c.shapes.length && isActive(c)) effectOf(c).draw(surface, c);
   }
-}
-
-const hasFilter = 'filter' in ctx;
-function drawBlur(c) {
-  const x = Math.round(c.rect.x * W), y = Math.round(c.rect.y * H);
-  const w = Math.round(c.rect.w * W), h = Math.round(c.rect.h * H);
-  const r = c.strength * H / 1080;
-  const pad = Math.ceil(r * 3);
-  // Snapshot the region plus a margin, so the blur has real pixels to sample at the rectangle's edges.
-  const sx = Math.max(0, x - pad), sy = Math.max(0, y - pad);
-  const sw = Math.min(W, x + w + pad) - sx, sh = Math.min(H, y + h + pad) - sy;
-  if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(x, y, w, h);
-  ctx.clip();
-  if (hasFilter) {
-    tmpCanvas.width = sw; tmpCanvas.height = sh;
-    tmpCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-    ctx.filter = `blur(${r}px)`;
-    // First an enlarged copy as an opaque base (otherwise the blur fades to transparent where the
-    // region touches the canvas border and the original shows through), then the real thing.
-    ctx.drawImage(tmpCanvas, sx - pad, sy - pad, sw + 2 * pad, sh + 2 * pad);
-    ctx.drawImage(tmpCanvas, sx, sy);
-  } else {
-    // No canvas filters (Safari): shrink and re-enlarge instead.
-    const k = Math.max(2, r);
-    tmpCanvas.width = Math.max(1, Math.round(w / k)); tmpCanvas.height = Math.max(1, Math.round(h / k));
-    tmpCtx.drawImage(canvas, x, y, w, h, 0, 0, tmpCanvas.width, tmpCanvas.height);
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(tmpCanvas, x, y, w, h);
-  }
-  ctx.restore();
 }
 
 function tick() {
@@ -492,15 +489,15 @@ function tick() {
   syncMedia();
   draw();
   updatePlayhead();
-  if (exporting) $('#export-progress').value = time / exporting.end;
+  if (exporting) exportProgress.value = time / exporting.end;
   requestAnimationFrame(tick);
 }
 
 // ---------------------------------------------------------------- project size / stage
-function setProjectSize(w, h) {
+function setProjectSize(w: number, h: number) {
   W = w & ~1; H = h & ~1; // encoders want even dimensions
   canvas.width = W; canvas.height = H;
-  const sel = $('#sel-size'), v = `${W}x${H}`;
+  const sel = $<HTMLSelectElement>('#sel-size'), v = `${W}x${H}`;
   if (![...sel.options].some(o => o.value === v)) sel.add(new Option(v, v));
   sel.value = v;
   fitStage();
@@ -514,52 +511,67 @@ function fitStage() {
 }
 new ResizeObserver(fitStage).observe($('#preview'));
 
-// ---------------------------------------------------------------- blur box on the preview
+// ---------------------------------------------------------------- shape boxes on the preview
+// One box per shape of the selected shapes clip; the selected shape's box carries the resize handles.
 function updateOverlay() {
-  const f = findClip(selectedId);
-  const on = !!f && f.clip.type === 'blur';
-  overlay.classList.toggle('active', on);
-  if (!on) return;
-  const r = f.clip.rect;
-  blurBox.style.left = r.x * 100 + '%';
-  blurBox.style.top = r.y * 100 + '%';
-  blurBox.style.width = r.w * 100 + '%';
-  blurBox.style.height = r.h * 100 + '%';
+  const c = selectedShapes();
+  overlay.classList.toggle('active', !!c);
+  if (!c) { overlay.innerHTML = ''; return; }
+  if (!c.shapes.some(s => s.id === selectedShapeId)) selectedShapeId = c.shapes[0]?.id ?? null;
+  overlay.innerHTML = c.shapes.map(s => {
+    const sel = s.id === selectedShapeId;
+    return `<div class="shape-box ${s.kind}${sel ? ' sel' : ''}" data-shape="${s.id}"
+      style="left:${s.x * 100}%;top:${s.y * 100}%;width:${s.w * 100}%;height:${s.h * 100}%">
+      ${sel ? '<i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>' : ''}</div>`;
+  }).join('');
 }
 
 overlay.addEventListener('pointerdown', e => {
-  const f = findClip(selectedId);
-  if (!f || f.clip.type !== 'blur' || e.button !== 0) return;
+  const c = selectedShapes();
+  if (!c || e.button !== 0) return;
   e.preventDefault();
-  const c = f.clip, r0 = { ...c.rect };
+  const target = e.target as HTMLElement;
   const b = overlay.getBoundingClientRect();
-  const P = ev => ({ x: clamp((ev.clientX - b.left) / b.width, 0, 1), y: clamp((ev.clientY - b.top) / b.height, 0, 1) });
+  const P = (ev: PointerEvent) => ({ x: clamp((ev.clientX - b.left) / b.width, 0, 1), y: clamp((ev.clientY - b.top) / b.height, 0, 1) });
   const p0 = P(e);
-  const handle = e.target.dataset.h;
-  const mode = handle ? 'resize' : e.target === blurBox ? 'move' : 'draw';
-  // resize/draw both stretch a rectangle between a fixed anchor corner and the pointer
-  const ax = mode === 'draw' ? p0.x : handle && handle.includes('w') ? r0.x + r0.w : r0.x;
-  const ay = mode === 'draw' ? p0.y : handle && handle.includes('n') ? r0.y + r0.h : r0.y;
+  const handle = target.dataset.h;
+  const boxId = target.closest<HTMLElement>('.shape-box')?.dataset.shape;
+  let shape = c.shapes.find(s => s.id === boxId); // undefined: the drag draws a new shape
+  const mode = handle ? 'resize' : shape ? 'move' : 'draw';
+  if (shape && shape.id !== selectedShapeId) {
+    selectedShapeId = shape.id;
+    updateOverlay();
+    renderInspector();
+  }
+  const r0 = shape ? { ...shape } : { x: p0.x, y: p0.y, w: 0, h: 0 };
+  // resize/draw both stretch a box between a fixed anchor corner and the pointer
+  const ax = handle?.includes('w') ? r0.x + r0.w : r0.x;
+  const ay = handle?.includes('n') ? r0.y + r0.h : r0.y;
   let dirty = false;
   drag(ev => {
     const p = P(ev);
+    if (!shape) {
+      if (Math.hypot(p.x - p0.x, p.y - p0.y) < 0.01) return;
+      shape = { id: newId('s'), kind: drawKind, ...r0 };
+      c.shapes.push(shape);
+      selectedShapeId = shape.id;
+    }
     if (mode === 'move') {
-      c.rect.x = clamp(r0.x + p.x - p0.x, 0, 1 - r0.w);
-      c.rect.y = clamp(r0.y + p.y - p0.y, 0, 1 - r0.h);
+      shape.x = clamp(r0.x + p.x - p0.x, 0, 1 - r0.w);
+      shape.y = clamp(r0.y + p.y - p0.y, 0, 1 - r0.h);
     } else {
-      if (mode === 'draw' && !dirty && Math.hypot(p.x - p0.x, p.y - p0.y) < 0.01) return;
-      c.rect = {
-        x: Math.min(ax, p.x), y: Math.min(ay, p.y),
-        w: Math.max(0.01, Math.abs(p.x - ax)), h: Math.max(0.01, Math.abs(p.y - ay)),
-      };
+      shape.x = Math.min(ax, p.x);
+      shape.y = Math.min(ay, p.y);
+      shape.w = Math.max(0.01, Math.abs(p.x - ax));
+      shape.h = Math.max(0.01, Math.abs(p.y - ay));
     }
     dirty = true;
     updateOverlay();
-  }, () => { if (dirty) commit(); });
+  }, () => { if (dirty) { commit(); renderAll(); } });
 });
 
-function drag(move, up) {
-  const onUp = ev => {
+function drag(move: (ev: PointerEvent) => void, up: (ev: PointerEvent) => void) {
+  const onUp = (ev: PointerEvent) => {
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', onUp);
     up(ev);
@@ -569,6 +581,14 @@ function drag(move, up) {
 }
 
 // ---------------------------------------------------------------- timeline rendering
+function clipName(c: Clip) {
+  if (c.type === 'shapes') return effectOf(c).label + (c.shapes.length > 1 ? ` ×${c.shapes.length}` : '');
+  let name = mediaOf(c).name;
+  if (c.noAudio) name += ' (video only)';
+  else if (c.type === 'audio' && mediaOf(c).type === 'video') name += ' (audio)';
+  return name;
+}
+
 function renderTimeline() {
   const viewW = tlScroll.clientWidth - 130;
   const lenSec = Math.max(projectEnd() + 10, viewW / pps);
@@ -583,15 +603,13 @@ function renderTimeline() {
   let html = `<div class="row ruler-row"><div class="hdr"></div><div class="lane ruler" id="ruler" style="width:${laneW}px">${ticks}<div id="ph-knob"></div></div></div>`;
 
   const selIds = selectedIds();
-  const selLinks = new Set(selIds.map(id => findClip(id).clip.link).filter(Boolean));
+  const selLinks = new Set(selIds.map(id => findClip(id)!.clip.link).filter(Boolean));
   for (const tr of state.tracks) {
     const clips = tr.clips.map(c => {
-      let name = c.type === 'blur' ? 'Blur' : media.get(c.mediaId).name;
-      if (c.noAudio) name += ' (video only)';
-      else if (c.type === 'audio' && media.get(c.mediaId).type === 'video') name += ' (audio)';
-      if (c.link) name = '\u{1F517} ' + name;
+      const name = (c.link ? '\u{1F517} ' : '') + clipName(c);
+      const kind = c.type === 'shapes' ? `shapes fx-${c.effect}` : c.type;
       const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
-      return `<div class="clip ${c.type}${cls}" data-clip="${c.id}"
+      return `<div class="clip ${kind}${cls}" data-clip="${c.id}"
         style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
         <div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
     }).join('');
@@ -599,7 +617,7 @@ function renderTimeline() {
       <div class="hdr">
         <span class="tname">${esc(tr.name)}</span>
         ${tr.kind === 'media' ? `<button data-act="mute" data-track="${tr.id}" class="${tr.muted ? 'on' : ''}" title="Mute audio">M</button>` : ''}
-        <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.kind === 'fx' ? 'Disable' : 'Hide'}">H</button>
+        <button data-act="hide" data-track="${tr.id}" class="${tr.hidden ? 'on' : ''}" title="${tr.kind === 'shapes' ? 'Disable' : 'Hide'}">H</button>
         <button data-act="del" data-track="${tr.id}" title="Delete track">&times;</button>
       </div>
       <div class="lane" data-track="${tr.id}" style="width:${laneW}px">${clips}</div></div>`;
@@ -615,11 +633,37 @@ function updatePlayhead() {
   ph.style.left = x + 'px';
   $('#ph-knob').style.left = time * pps + 'px';
   $('#time').textContent = `${fmt(time)} / ${fmt(projectEnd())}`;
-  blurBox.classList.toggle('inactive', !(findClip(selectedId) && isActive(findClip(selectedId).clip)));
+  const sel = findClip(selectedId);
+  overlay.classList.toggle('inactive', !(sel && isActive(sel.clip)));
   if (playing) { // keep the playhead in view
     const right = tlScroll.scrollLeft + tlScroll.clientWidth;
     if (x > right - 20 || x < tlScroll.scrollLeft + 130) tlScroll.scrollLeft = x - 180;
   }
+}
+
+const SHAPE_HINTS: Record<EffectKind, string> = {
+  blur: 'Everything inside the shapes is blurred.',
+  highlight: 'Everything outside the shapes is darkened. Shapes in this clip join into islands that stay untouched.',
+  solid: 'The shapes are filled with the colour.',
+};
+
+function shapesInspector(c: ShapesClip) {
+  const fx = effectOf(c);
+  const values = c as unknown as Record<string, number | string>;
+  let html = fx.controls.map(k => k.type === 'color'
+    ? `<label>${k.label}<input type="color" data-f="${k.field}" value="${esc(values[k.field])}"></label>`
+    : `<label>${k.label}<input type="range" data-f="${k.field}" min="${k.min}" max="${k.max}" step="${k.step ?? 1}" value="${values[k.field]}"></label>`).join('');
+  const count: Record<string, number> = {};
+  html += `<h3>Shapes</h3><div class="shape-list">${c.shapes.map(s => {
+    count[s.kind] = (count[s.kind] || 0) + 1;
+    return `<div class="shape-item${s.id === selectedShapeId ? ' sel' : ''}" data-shape="${s.id}">
+      <span>${SHAPE_NAMES[s.kind]} ${count[s.kind]}</span>
+      ${c.shapes.length > 1 ? `<button data-del-shape="${s.id}" title="Remove this shape">&times;</button>` : ''}</div>`;
+  }).join('')}</div>
+    <div class="btn-row"><button data-add-shape="rect">+ Rectangle</button><button data-add-shape="ellipse">+ Circle</button></div>
+    <p class="hint">${SHAPE_HINTS[c.effect]}</p>
+    <p class="hint">On the preview: drag a shape to move it, drag a corner to resize, or drag anywhere else to draw another ${SHAPE_NAMES[drawKind].toLowerCase()}.</p>`;
+  return html;
 }
 
 function renderInspector() {
@@ -627,19 +671,18 @@ function renderInspector() {
   if (!f) {
     inspector.innerHTML = `<h3>Shortcuts</h3><p class="hint">
       <kbd>Space</kbd> play / pause<br><kbd>S</kbd> split at playhead<br><kbd>Del</kbd> delete clip<br>
-      <kbd>B</kbd> add blur region<br><kbd>Shift</kbd>+click select several<br><kbd>G</kbd> merge selected clips<br><kbd>U</kbd> demerge (detach audio / unlink)<br><kbd>&larr;</kbd> <kbd>&rarr;</kbd> step one frame<br>
+      <kbd>B</kbd> add blur<br><kbd>H</kbd> add highlight<br><kbd>Shift</kbd>+click select several<br><kbd>G</kbd> merge selected clips<br><kbd>U</kbd> demerge (detach audio / unlink)<br><kbd>&larr;</kbd> <kbd>&rarr;</kbd> step one frame<br>
       <kbd>Home</kbd> <kbd>End</kbd> jump<br><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd> undo / redo<br>
       <kbd>Ctrl</kbd>+wheel zoom timeline</p>
       <p class="hint">Drag clips to move them between tracks, drag their edges to trim. Upper tracks cover lower ones.</p>`;
     return;
   }
   const c = f.clip;
-  let html = `<h3>${esc(c.type === 'blur' ? 'Blur region' : media.get(c.mediaId).name)}</h3>
+  let html = `<h3>${esc(c.type === 'shapes' ? effectOf(c).label : mediaOf(c).name)}</h3>
     <label>Start (s)<input type="number" data-f="start" min="0" step="0.1" value="${c.start.toFixed(2)}"></label>
     <label>Duration (s)<input type="number" data-f="dur" min="${MIN_DUR}" step="0.1" value="${c.dur.toFixed(2)}"></label>`;
-  if (c.type === 'blur') {
-    html += `<label>Blur strength<input type="range" data-f="strength" min="2" max="100" value="${c.strength}"></label>
-      <p class="hint">On the preview: drag the box to move it, drag a corner to resize, or drag anywhere else to draw a new box.</p>`;
+  if (c.type === 'shapes') {
+    html += shapesInspector(c);
   } else if (timed(c) && !c.noAudio) {
     html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
   }
@@ -650,44 +693,75 @@ function renderInspector() {
   inspector.innerHTML = html;
 }
 
-inspector.addEventListener('input', e => {
-  const f = findClip(selectedId), field = e.target.dataset.f;
-  if (f && e.target.type === 'range') f.clip[field] = +e.target.value; // live preview while sliding
+/** Write a slider / colour input into the clip field it is bound to. Returns false if it isn't such an input. */
+function applyControl(c: Clip, input: HTMLInputElement) {
+  const field = input.dataset.f;
+  if (!field || (input.type !== 'range' && input.type !== 'color')) return false;
+  const ok = c.type === 'shapes' ? effectOf(c).controls.some(k => k.field === field) : field === 'volume';
+  if (!ok) return false;
+  (c as unknown as Record<string, number | string>)[field] = input.type === 'color' ? input.value : +input.value;
+  return true;
+}
+inspector.addEventListener('input', e => { // live preview while sliding
+  const f = findClip(selectedId);
+  if (f) applyControl(f.clip, e.target as HTMLInputElement);
 });
 inspector.addEventListener('change', e => {
-  const f = findClip(selectedId), field = e.target.dataset.f;
+  const input = e.target as HTMLInputElement;
+  const f = findClip(selectedId), field = input.dataset.f;
   if (!f || !field) return;
   const { clip: c, track } = f;
-  const v = +e.target.value;
+  const v = +input.value;
   if (field === 'start' && isFinite(v)) {
     c.start = resolve(track, c, Math.max(0, v));
   } else if (field === 'dur' && isFinite(v)) {
     const next = Math.min(Infinity, ...track.clips.filter(o => o !== c && o.start >= c.start).map(o => o.start));
-    const srcLeft = timed(c) ? media.get(c.mediaId).duration - c.in : Infinity;
+    const srcLeft = timed(c) ? mediaOf(c).duration - c.in : Infinity;
     c.dur = clamp(v, MIN_DUR, Math.min(next - c.start, srcLeft));
-  } else if (e.target.type === 'range') {
-    c[field] = v;
+  } else if (!applyControl(c, input)) {
+    return;
   }
   commit();
+  renderAll();
+});
+inspector.addEventListener('click', e => {
+  const c = selectedShapes();
+  if (!c) return;
+  const target = e.target as HTMLElement;
+  const add = target.closest<HTMLElement>('[data-add-shape]')?.dataset.addShape as ShapeKind | undefined;
+  const del = target.closest<HTMLElement>('[data-del-shape]')?.dataset.delShape;
+  const pick = target.closest<HTMLElement>('.shape-item')?.dataset.shape;
+  if (add) {
+    drawKind = add;
+    const shape: Shape = newShape(newId('s'), add, W, H, c.shapes.length);
+    c.shapes.push(shape);
+    selectedShapeId = shape.id;
+    commit();
+  } else if (del && c.shapes.length > 1) {
+    c.shapes = c.shapes.filter(s => s.id !== del);
+    commit();
+  } else if (pick) {
+    selectedShapeId = pick;
+  } else return;
   renderAll();
 });
 
 function renderAll() {
   renderTimeline();
+  updateOverlay(); // first: it settles which shape is selected, which the inspector shows
   renderInspector();
-  updateOverlay();
 }
 
 // ---------------------------------------------------------------- timeline interaction
-const pointerTime = e => (e.clientX - $('#ruler').getBoundingClientRect().left) / pps;
+const pointerTime = (e: MouseEvent) => (e.clientX - $('#ruler').getBoundingClientRect().left) / pps;
 
-function snapPoints(exclude) {
+function snapPoints(exclude: Set<Clip>) {
   const pts = [0, time];
   for (const { clip: c } of allClips()) if (!exclude.has(c)) pts.push(c.start, c.start + c.dur);
   return pts;
 }
 /** Smallest shift (within 8px) that puts one of `edges` on a snap point; 0 if none is close. */
-function snapDelta(edges, exclude) {
+function snapDelta(edges: number[], exclude: Set<Clip>) {
   let best = 8 / pps, delta = 0;
   for (const p of snapPoints(exclude)) for (const e of edges) {
     if (Math.abs(p - e) < best) { best = Math.abs(p - e); delta = p - e; }
@@ -696,40 +770,41 @@ function snapDelta(edges, exclude) {
 }
 
 tlInner.addEventListener('pointerdown', e => {
-  if (e.button !== 0 || e.target.closest('button')) return;
-  const clipEl = e.target.closest('.clip');
-  if (e.target.id === 'playhead') { // grabbing the red line scrubs, even where it crosses a clip
+  const target = e.target as HTMLElement;
+  if (e.button !== 0 || target.closest('button')) return;
+  const clipEl = target.closest<HTMLElement>('.clip');
+  if (target.id === 'playhead') { // grabbing the red line scrubs, even where it crosses a clip
     e.preventDefault();
     drag(ev => seek(pointerTime(ev)), () => {});
   } else if (clipEl) {
     e.preventDefault();
-    const id = clipEl.dataset.clip;
-    const handle = e.target.closest('.h');
+    const id = clipEl.dataset.clip!;
+    const handle = target.closest('.h');
     const side = handle && (handle.classList.contains('l') ? 'l' : 'r');
     select(id, e.shiftKey);
     if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
-  } else if (e.target.closest('.lane')) {
+  } else if (target.closest('.lane')) {
     e.preventDefault();
-    if (!e.target.closest('.ruler')) select(null);
+    if (!target.closest('.ruler')) select(null);
     seek(pointerTime(e));
     drag(ev => seek(pointerTime(ev)), () => {});
   }
 });
 
-function startMove(e, id) {
-  const grab = pointerTime(e) - findClip(id).clip.start;
+function startMove(e: PointerEvent, id: string) {
+  const grab = pointerTime(e) - findClip(id)!.clip.start;
   const x0 = e.clientX, y0 = e.clientY;
   let moved = false;
   drag(ev => {
     if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
     moved = true;
-    let { clip: c, track } = findClip(id);
-    const lane = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('.lane[data-track]');
+    const { clip: c, track } = findClip(id)!;
+    const lane = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>('.lane[data-track]');
     const over = lane && state.tracks.find(t => t.id === lane.dataset.track);
     const mates = linkMates(c);
     const group = new Set([c, ...mates.map(m => m.clip)]);
     const target = over && over.kind === track.kind && !mates.some(m => m.track === over) ? over : track;
-    const moveTo = dest => {
+    const moveTo = (dest: Track) => {
       if (dest === track) return;
       track.clips.splice(track.clips.indexOf(c), 1);
       dest.clips.push(c);
@@ -742,7 +817,7 @@ function startMove(e, id) {
     } else {
       // A merged group keeps its internal offsets, so it only moves when every member fits.
       const d = Math.max(s - c.start, -Math.min(...[...group].map(g => g.start)));
-      const fits = tr => !overlaps(tr, c, c.start + d, group)
+      const fits = (tr: Track) => !overlaps(tr, c, c.start + d, group)
         && mates.every(m => !overlaps(m.track, m.clip, m.clip.start + d, group));
       const dest = fits(target) ? target : fits(track) ? track : null;
       if (dest) {
@@ -754,13 +829,13 @@ function startMove(e, id) {
   }, () => { if (moved) { commit(); renderInspector(); } });
 }
 
-function startTrim(id, side) {
-  const { clip: c, track } = findClip(id);
+function startTrim(id: string, side: 'l' | 'r') {
+  const { clip: c, track } = findClip(id)!;
   const end0 = c.start + c.dur;
   const others = track.clips.filter(o => o !== c);
   const prevEnd = Math.max(0, ...others.filter(o => o.start + o.dur <= c.start + EPS).map(o => o.start + o.dur));
   const nextStart = Math.min(Infinity, ...others.filter(o => o.start >= end0 - EPS).map(o => o.start));
-  const srcDur = timed(c) ? media.get(c.mediaId).duration : Infinity;
+  const srcDur = timed(c) ? mediaOf(c).duration : Infinity;
   let dirty = false;
   drag(ev => {
     let t = pointerTime(ev);
@@ -782,10 +857,11 @@ function startTrim(id, side) {
 }
 
 tlInner.addEventListener('click', e => {
-  const btn = e.target.closest('button[data-act]');
+  const btn = (e.target as HTMLElement).closest<HTMLElement>('button[data-act]');
   if (!btn) return;
   const i = state.tracks.findIndex(t => t.id === btn.dataset.track);
   const tr = state.tracks[i];
+  if (!tr) return;
   if (btn.dataset.act === 'mute') tr.muted = !tr.muted;
   if (btn.dataset.act === 'hide') tr.hidden = !tr.hidden;
   if (btn.dataset.act === 'del') {
@@ -795,34 +871,36 @@ tlInner.addEventListener('click', e => {
   changed();
 });
 
-function setZoom(v) {
-  $('#zoom').value = v;
+function setZoom(v: number) {
+  zoomInput.value = String(v);
   pps = 2 * Math.pow(200, v / 100); // 2 .. 400 px per second
   renderTimeline();
 }
-$('#zoom').addEventListener('input', e => setZoom(+e.target.value));
+zoomInput.addEventListener('input', () => setZoom(+zoomInput.value));
 tlScroll.addEventListener('wheel', e => {
   if (!e.ctrlKey) return;
   e.preventDefault();
-  setZoom(clamp(+$('#zoom').value - Math.sign(e.deltaY) * 4, 0, 100));
+  setZoom(clamp(+zoomInput.value - Math.sign(e.deltaY) * 4, 0, 100));
 }, { passive: false });
 window.addEventListener('resize', renderTimeline);
 
 // ---------------------------------------------------------------- drag & drop (files from the OS, media from the bin)
 $('#bin').addEventListener('dragstart', e => {
-  const item = e.target.closest('.bin-item');
-  if (item) e.dataTransfer.setData('text/plain', 'media:' + item.dataset.media);
+  const item = (e.target as HTMLElement).closest<HTMLElement>('.bin-item');
+  if (item) e.dataTransfer!.setData('text/plain', 'media:' + item.dataset.media);
 });
 $('#bin').addEventListener('click', e => {
-  const id = e.target.dataset.add;
-  if (id) addClip(media.get(id));
+  const m = media.get((e.target as HTMLElement).dataset.add ?? '');
+  if (m) addClip(m);
 });
 document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => {
   e.preventDefault();
-  if (e.dataTransfer.files.length) { importFiles([...e.dataTransfer.files]); return; }
-  const m = media.get(e.dataTransfer.getData('text/plain').replace(/^media:/, ''));
-  const lane = e.target.closest?.('.lane[data-track]');
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  if (dt.files.length) { importFiles([...dt.files]); return; }
+  const m = media.get(dt.getData('text/plain').replace(/^media:/, ''));
+  const lane = (e.target as HTMLElement).closest?.<HTMLElement>('.lane[data-track]');
   if (!m || !lane) return;
   const t = Math.max(0, pointerTime(e));
   addClip(m, state.tracks.find(tr => tr.id === lane.dataset.track), t + snapDelta([t], new Set()));
@@ -841,13 +919,13 @@ async function exportVideo() {
   select(null);
   ensureAudio();
   await actx.resume();
-  $('#export-progress').value = 0;
-  $('#export-modal').hidden = false;
+  exportProgress.value = 0;
+  exportModal.hidden = false;
 
   // Park on the first frame and wait for the clips there to be decoded before rolling.
   seek(0);
   const t0 = performance.now();
-  await new Promise(res => {
+  await new Promise<void>(res => {
     const check = () => {
       const ready = allClips().every(({ clip: c }) => {
         const o = clipEls.get(c.id);
@@ -857,12 +935,12 @@ async function exportVideo() {
     };
     check();
   });
-  if ($('#export-modal').hidden) return; // cancelled while waiting
+  if (exportModal.hidden) return; // cancelled while waiting
 
   const stream = canvas.captureStream(FPS);
   for (const tr of streamDest.stream.getAudioTracks()) stream.addTrack(tr);
   const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
-  const chunks = [];
+  const chunks: Blob[] = [];
   const ex = exporting = { rec, end, cancelled: false };
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   rec.onstop = () => {
@@ -878,8 +956,8 @@ async function exportVideo() {
   play();
 }
 
-function finishExport(cancelled) {
-  $('#export-modal').hidden = true;
+function finishExport(cancelled: boolean) {
+  exportModal.hidden = true;
   const ex = exporting;
   if (!ex) return;
   exporting = null;
@@ -889,20 +967,21 @@ function finishExport(cancelled) {
 }
 
 // ---------------------------------------------------------------- buttons, keyboard
-let toastTimer;
-function toast(msg) {
+let toastTimer: number | undefined;
+function toast(msg: string) {
   const el = $('#toast');
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4000);
+  toastTimer = window.setTimeout(() => { el.hidden = true; }, 4000);
 }
 
+const fileInput = $<HTMLInputElement>('#file-input');
 $('#btn-new').onclick = newProject;
-$('#btn-import').onclick = () => $('#file-input').click();
-$('#file-input').onchange = e => { importFiles([...e.target.files]); e.target.value = ''; };
-$('#sel-size').onchange = e => {
-  const [w, h] = e.target.value.split('x').map(Number);
+$('#btn-import').onclick = () => fileInput.click();
+fileInput.onchange = () => { importFiles([...(fileInput.files ?? [])]); fileInput.value = ''; };
+$<HTMLSelectElement>('#sel-size').onchange = e => {
+  const [w, h] = (e.target as HTMLSelectElement).value.split('x').map(Number);
   sizeLocked = true;
   setProjectSize(w, h);
 };
@@ -913,14 +992,16 @@ $('#btn-cancel-export').onclick = () => finishExport(true);
 $('#btn-play').onclick = () => (playing ? pause() : play());
 $('#btn-split').onclick = splitAtPlayhead;
 $('#btn-delete').onclick = deleteSelected;
-$('#btn-blur').onclick = addBlur;
+$('#btn-blur').onclick = () => addShapes('blur');
+$('#btn-highlight').onclick = () => addShapes('highlight');
+$('#btn-solid').onclick = () => addShapes('solid');
 $('#btn-merge').onclick = mergeSelected;
 $('#btn-demerge').onclick = demergeSelected;
 $('#btn-track').onclick = () => { addTrack('media'); changed(); };
 
 document.addEventListener('keydown', e => {
-  if (exporting || !$('#export-modal').hidden) return;
-  if (e.target.matches('input[type=number], input[type=text], select')) return;
+  if (exporting || !exportModal.hidden) return;
+  if ((e.target as HTMLElement).matches('input[type=number], input[type=text], select')) return;
   const k = e.key.toLowerCase();
   if (e.ctrlKey || e.metaKey) {
     if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
@@ -929,7 +1010,8 @@ document.addEventListener('keydown', e => {
   }
   if (k === ' ') { e.preventDefault(); playing ? pause() : play(); }
   else if (k === 's') splitAtPlayhead();
-  else if (k === 'b') addBlur();
+  else if (k === 'b') addShapes('blur');
+  else if (k === 'h') addShapes('highlight');
   else if (k === 'g') mergeSelected();
   else if (k === 'u') demergeSelected();
   else if (k === 'delete' || k === 'backspace') deleteSelected();
@@ -942,26 +1024,29 @@ document.addEventListener('keydown', e => {
 // ---------------------------------------------------------------- boot
 (async function boot() {
   await loadSavedMedia();
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
+  let saved: any = null;
+  try { saved = JSON.parse(localStorage.getItem(SAVE_KEY) ?? 'null'); } catch {}
   if (saved && Array.isArray(saved.tracks)) {
-    state.tracks = saved.tracks;
+    state.tracks = migrateTracks(saved.tracks);
     // drop anything whose source file didn't make it into storage, or that is malformed
-    for (const tr of state.tracks) tr.clips = tr.clips.filter(c => c.dur > 0 && c.start >= 0 && (c.type === 'blur' || media.has(c.mediaId)));
+    for (const tr of state.tracks) {
+      tr.clips = tr.clips.filter(c => c.dur > 0 && c.start >= 0
+        && (c.type === 'shapes' ? Array.isArray(c.shapes) && c.shapes.length > 0 && c.effect in EFFECTS : media.has(c.mediaId)));
+    }
     W = saved.W || W; H = saved.H || H;
     sizeLocked = !!saved.sizeLocked;
     time = saved.time || 0;
   } else {
-    addTrack('fx');
+    addTrack('shapes');
     addTrack('media');
     addTrack('media');
   }
-  $('#zoom').value = saved?.zoom ?? 60;
+  zoomInput.value = saved?.zoom ?? 60;
   setProjectSize(W, H);
   normalizeLinks();
   syncElements();
   commit();
-  setZoom(+$('#zoom').value);
+  setZoom(+zoomInput.value);
   renderAll();
   renderBin();
   requestAnimationFrame(tick);

@@ -39,6 +39,21 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
   display: block; width: 100%; margin-top: 3px; padding: 4px 6px;
   background: #121317; border: 1px solid #3b3e48; border-radius: 4px;
 }
+#inspector input[type=color] {
+  display: block; width: 100%; height: 28px; margin-top: 3px; padding: 2px;
+  background: #121317; border: 1px solid #3b3e48; border-radius: 4px; cursor: pointer;
+}
+#inspector h3 + .shape-list { margin-top: 0; }
+#inspector label + h3 { margin-top: 16px; }
+.shape-item {
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px; margin-bottom: 3px;
+  border-radius: 5px; background: #25272e; border: 1px solid transparent; cursor: pointer;
+}
+.shape-item.sel { border-color: #ffb020; }
+.shape-item span { flex: 1; }
+.shape-item button { padding: 0 6px; }
+.btn-row { display: flex; gap: 6px; margin: 8px 0; }
+.btn-row button { flex: 1; }
 #inspector input[type=range] { display: block; width: 100%; margin-top: 3px; }
 .hint { color: #7d7f89; font-size: 12px; }
 .hint kbd {
@@ -67,20 +82,27 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 #canvas { display: block; width: 100%; height: 100%; }
 #overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 #overlay.active { pointer-events: auto; cursor: crosshair; }
-#blur-box {
-  position: absolute; display: none; cursor: move;
-  border: 2px solid #ffb020; box-shadow: 0 0 0 1px rgba(0,0,0,.6);
+.shape-box {
+  position: absolute; cursor: move;
+  border: 1px dashed rgba(255,176,32,.7); box-shadow: 0 0 0 1px rgba(0,0,0,.4);
 }
-#overlay.active #blur-box { display: block; }
-#blur-box.inactive { border-style: dashed; opacity: .7; }
-#blur-box i {
+.shape-box.sel { border: 2px solid #ffb020; box-shadow: 0 0 0 1px rgba(0,0,0,.6); }
+/* a circle shows its outline inside a faint bounding box, which is what the corner handles resize */
+.shape-box.ellipse, .shape-box.ellipse.sel { border: 1px dotted rgba(255,176,32,.45); box-shadow: none; }
+.shape-box.ellipse::before {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%; pointer-events: none;
+  border: 1px dashed rgba(255,176,32,.7); box-shadow: 0 0 0 1px rgba(0,0,0,.4);
+}
+.shape-box.ellipse.sel::before { border: 2px solid #ffb020; box-shadow: 0 0 0 1px rgba(0,0,0,.6); }
+#overlay.inactive .shape-box { opacity: .6; }
+.shape-box i {
   position: absolute; width: 12px; height: 12px; background: #ffb020;
   border: 1px solid #000; border-radius: 2px;
 }
-#blur-box i[data-h=nw] { left: -7px; top: -7px; cursor: nwse-resize; }
-#blur-box i[data-h=se] { right: -7px; bottom: -7px; cursor: nwse-resize; }
-#blur-box i[data-h=ne] { right: -7px; top: -7px; cursor: nesw-resize; }
-#blur-box i[data-h=sw] { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.shape-box i[data-h=nw] { left: -7px; top: -7px; cursor: nwse-resize; }
+.shape-box i[data-h=se] { right: -7px; bottom: -7px; cursor: nwse-resize; }
+.shape-box i[data-h=ne] { right: -7px; top: -7px; cursor: nesw-resize; }
+.shape-box i[data-h=sw] { left: -7px; bottom: -7px; cursor: nesw-resize; }
 
 /* ---- timeline ---- */
 #tl-scroll { height: 250px; flex: none; overflow: auto; background: #17181c; }
@@ -95,7 +117,7 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 .hdr button { padding: 0 5px; font-size: 11px; line-height: 18px; }
 .hdr button.on { background: #b3392f; border-color: #b3392f; color: #fff; }
 .lane { position: relative; height: 46px; border-bottom: 1px solid #2c2e36; }
-.track.fx .lane { height: 30px; background: #1b1a16; }
+.track.shapes .lane { height: 30px; background: #1b1a16; }
 .ruler-row { position: sticky; top: 0; z-index: 6; }
 .ruler-row .hdr { z-index: 7; }
 .lane.ruler { height: 24px; background: #1f2026; cursor: pointer; }
@@ -111,7 +133,9 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 }
 .clip.audio { background: #2b9a6c; }
 .clip.image { background: #a0509f; }
-.clip.blur { background: #b87a10; }
+.clip.fx-blur { background: #b87a10; }
+.clip.fx-highlight { background: #1a93a8; }
+.clip.fx-solid { background: #b5503c; }
 .clip.sel { outline: 2px solid #fff; outline-offset: -1px; z-index: 2; }
 .clip .label {
   padding: 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
