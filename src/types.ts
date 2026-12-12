@@ -66,6 +66,8 @@ export interface Track {
   effect?: EffectKind;
   /** Media tracks only: an audio track, which is where microphone recordings go. */
   audio?: boolean;
+  /** Speed last set for the whole track (1 if absent). It has already been applied to the clips. */
+  speed?: number;
   name: string;
   muted: boolean;
   hidden: boolean;

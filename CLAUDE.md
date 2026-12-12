@@ -11,9 +11,10 @@ A video editor that runs entirely in the browser. [README.md](README.md) covers 
 - No help or shortcut panels. A shortcut is shown where its action is: in the button's tooltip, or beside the entry in a right-click menu.
 
 **Prefer direct manipulation.** If something is visible, the way to change it is to act on it where it is:
-- Drag to move, drag an edge or corner to resize or trim, drag on empty space to draw. A track's name is its handle: drag it sideways to slide the whole track.
+- Drag to move, drag an edge or corner to resize or trim, drag on empty space to draw. A track's name is its handle: drag it sideways to slide the whole track, up or down to change which track is on top.
 - New things are made where they will live: the + under the track names adds a track (and asks which kind); double-clicking an empty stretch of an effect track adds a clip there.
 - Right-click a clip (or shape, or track) for the actions that apply to it. This is where per-item actions such as merge, unmerge, detach audio and delete track live.
+- Anything on the timeline can be selected by clicking it: a clip, or a track by its name. The right-hand panel shows the controls for whatever is selected, and nothing when nothing is.
 - Inspector fields and sliders are for values that can't be dragged (blur strength, colour, exact times), not a substitute for dragging.
 - Keyboard shortcuts are a faster second route, never the only one.
 

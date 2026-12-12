@@ -206,5 +206,9 @@ h2, h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 }
 .clip .fade.in { margin-left: -5px; }
 .clip .fade.out { margin-right: -5px; }
-.track .hdr { cursor: ew-resize; }
+.track .hdr { cursor: grab; }
+.track.lifted .hdr { background: #353842; cursor: grabbing; }
+.track.lifted .lane { background: #23252c; }
 .track .hdr button { cursor: pointer; }
+.track.picked .hdr { box-shadow: inset 3px 0 0 #fff; background: #2a2c33; }
+#inspector label .val { float: right; color: #dcdde2; font-variant-numeric: tabular-nums; }

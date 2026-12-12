@@ -39,6 +39,7 @@ let W = 1920, H = 1080, sizeLocked = false;
 let time = 0, playing = false, playT0 = 0, playWall0 = 0;
 let pps = 60;                              // timeline zoom: pixels per second
 let selectedId: string | null = null;      // primary selection (inspector, shape boxes)
+let selectedTrackId: string | null = null; // a selected track (its name was clicked); never together with a clip
 const extraSel = new Set<string>();        // further clips added with Shift+click
 let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
 // Was a shape the last thing the user picked (on the preview or in the shape list), as opposed to its clip
@@ -237,6 +238,7 @@ function restore(i: number) {
   hIndex = i;
   state.tracks = JSON.parse(history[i]);
   if (!findClip(selectedId)) selectedId = null;
+  if (!selectedTrack()) selectedTrackId = null;
   extraSel.clear();
   syncElements();
   renderAll();
@@ -449,8 +451,19 @@ function splitAtPlayhead() {
   changed();
 }
 
-/** Delete whatever was picked last: the shape being edited on the preview, or else the selected clips. */
+const selectedTrack = () => state.tracks.find(t => t.id === selectedTrackId);
+function selectTrack(tr: Track) {
+  selectedId = null;
+  extraSel.clear();
+  shapeFocused = false;
+  selectedTrackId = tr.id;
+  renderAll();
+}
+
+/** Delete whatever was picked last: the selected track, the shape being edited on the preview, or else the selected clips. */
 function deleteSelection() {
+  const tr = selectedTrack();
+  if (tr) { deleteTrack(tr); return; }
   const c = selectedShapes();
   if (!shapeFocused || !c || c.shapes.length < 2) { deleteSelected(); return; } // a clip's only shape goes with its clip
   const i = c.shapes.findIndex(s => s.id === selectedShapeId);
@@ -513,12 +526,14 @@ function demergeSelected() {
 
 function select(id: string | null, add = false) {
   shapeFocused = false;
+  const hadTrack = !!selectedTrackId;
+  selectedTrackId = null;
   if (add && id && selectedId && id !== selectedId) {
     extraSel.add(selectedId);
     extraSel.delete(id);
     selectedId = id;
   } else {
-    if (selectedId === id && !extraSel.size) return;
+    if (selectedId === id && !extraSel.size && !hadTrack) return;
     extraSel.clear();
     selectedId = id;
   }
@@ -590,11 +605,21 @@ function syncMedia() {
 function draw() {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
-  // bottom track first, so upper tracks cover lower ones
+  const surface = { ctx, canvas, W, H };
+  // Bottom track first, so upper tracks cover lower ones. An effect track works on whatever the
+  // tracks beneath it have drawn, so a blur placed under a video track leaves that video sharp.
   for (let i = state.tracks.length - 1; i >= 0; i--) {
     const tr = state.tracks[i];
-    if (tr.kind !== 'media' || tr.hidden) continue;
+    if (tr.hidden) continue;
     for (const c of tr.clips) {
+      if (c.type === 'shapes') {
+        if (!c.shapes.length) continue;
+        // The clip being edited is drawn whenever its shape boxes are on screen, and at full strength,
+        // so what is dragged is what is seen: also at the very start of a fade, or with the playhead elsewhere.
+        const editing = !playing && c.id === selectedId;
+        if (editing || isActive(c)) effectOf(c).draw(surface, c, editing ? null : time - c.start);
+        continue;
+      }
       if (!isActive(c)) continue;
       let src: CanvasImageSource, sw: number, sh: number;
       if (c.type === 'video') {
@@ -608,18 +633,6 @@ function draw() {
       } else continue;
       const s = Math.min(W / sw, H / sh);
       ctx.drawImage(src, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
-    }
-  }
-  const surface = { ctx, canvas, W, H };
-  for (let i = state.tracks.length - 1; i >= 0; i--) {
-    const tr = state.tracks[i];
-    if (tr.kind !== 'shapes' || tr.hidden) continue;
-    for (const c of tr.clips) {
-      if (c.type !== 'shapes' || !c.shapes.length) continue;
-      // The clip being edited is drawn whenever its shape boxes are on screen, and at full strength,
-      // so what is dragged is what is seen: also at the very start of a fade, or with the playhead elsewhere.
-      const editing = !playing && c.id === selectedId;
-      if (editing || isActive(c)) effectOf(c).draw(surface, c, editing ? null : time - c.start);
     }
   }
 }
@@ -783,8 +796,8 @@ function renderTimeline() {
         style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
         ${wave}${fades}<div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
     }).join('') + (recHere(tr) ? `<div class="clip rec" id="rec-clip"><svg class="wave" viewBox="0 -1 1 2" preserveAspectRatio="none"><path/></svg></div>` : '');
-    html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
-      <div class="hdr" data-track="${tr.id}" title="Drag left or right to slide every clip on this track. Right-click for more.">
+    html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}${tr.id === liftedTrack ? ' lifted' : ''}${tr.id === selectedTrackId ? ' picked' : ''}">
+      <div class="hdr" data-track="${tr.id}" title="Drag up or down to put this track above or below the others; drag sideways to slide every clip on it. Right-click for more.">
         <span class="tname">${esc(tr.name)}</span>
         ${tr.audio ? (recHere(tr)
           ? `<button data-act="rec" data-track="${tr.id}" class="on" title="Stop recording (R)">${icons.stop}</button>`
@@ -844,8 +857,21 @@ function shapesInspector(c: ShapesClip) {
   return html;
 }
 
+// The speed slider works in doublings, so normal speed sits in the middle: -2 is a quarter speed, 2 is four times.
+const sliderSpeed = (v: number) => Math.round(2 ** v * 100) / 100;
+const speedText = (s: number) => `${+s.toFixed(2)}\u00d7`;
+function speedSlider(speed: number) {
+  return `<label>Speed <span class="val">${speedText(speed)}</span><input type="range" data-f="speed" min="-2" max="2" step="0.02" value="${Math.log2(speed)}"></label>`;
+}
+
 function renderInspector() {
   const f = findClip(selectedId);
+  const tr = f ? undefined : selectedTrack();
+  if (tr) {
+    inspector.innerHTML = `<h3>${esc(tr.name)}</h3>${speedSlider(tr.speed || 1)}
+      <p class="hint">Changes every clip on the track together, and the gaps between them.</p>`;
+    return;
+  }
   if (!f) {
     inspector.innerHTML = '';
     return;
@@ -857,7 +883,7 @@ function renderInspector() {
   if (c.type === 'shapes') {
     html += shapesInspector(c);
   } else if (timed(c)) {
-    html += `<label>Speed (&times;)<input type="number" data-f="speed" min="${MIN_SPEED}" max="${MAX_SPEED}" step="0.05" value="${+speedOf(c).toFixed(2)}"></label>`;
+    html += speedSlider(speedOf(c));
     if (!c.noAudio) html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
   }
   const mates = linkMates(c).length;
@@ -877,17 +903,24 @@ function applyControl(c: Clip, input: HTMLInputElement) {
   return true;
 }
 inspector.addEventListener('input', e => { // live preview while sliding
+  const input = e.target as HTMLInputElement;
+  if (input.dataset.f === 'speed') { // applied on release (it moves clips); meanwhile show where it will land
+    input.parentElement!.querySelector('.val')!.textContent = speedText(sliderSpeed(+input.value));
+    return;
+  }
   const f = findClip(selectedId);
   if (f) applyControl(f.clip, e.target as HTMLInputElement);
 });
 inspector.addEventListener('change', e => {
   const input = e.target as HTMLInputElement;
   const f = findClip(selectedId), field = input.dataset.f;
+  const tr = f ? undefined : selectedTrack();
+  if (tr && field === 'speed') { setTrackSpeed(tr, sliderSpeed(+input.value)); return; }
   if (!f || !field) return;
   const { clip: c, track } = f;
   const v = +input.value;
-  if (field === 'speed' && isFinite(v) && v > 0) {
-    setClipSpeed(c, v);
+  if (field === 'speed' && isFinite(v)) {
+    setClipSpeed(c, sliderSpeed(v));
   } else if (field === 'start' && isFinite(v)) {
     c.start = resolve(track, c, Math.max(0, v));
   } else if (field === 'dur' && isFinite(v)) {
@@ -995,6 +1028,7 @@ function pasteShape() {
 }
 
 function renderAll() {
+  if (selectedId) selectedTrackId = null;
   renderTimeline();
   updateOverlay(); // first: it settles which shape is selected, which the inspector shows
   renderInspector();
@@ -1036,7 +1070,7 @@ tlInner.addEventListener('pointerdown', e => {
   } else if (target.closest('.hdr[data-track]')) {
     e.preventDefault();
     const tr = state.tracks.find(t => t.id === target.closest<HTMLElement>('.hdr')!.dataset.track);
-    if (tr) startTrackShift(e, tr);
+    if (tr) startTrackDrag(e, tr);
   } else if (target.closest('.lane')) {
     e.preventDefault();
     if (!target.closest('.ruler')) select(null);
@@ -1083,29 +1117,52 @@ function startMove(e: PointerEvent, id: string) {
   }, () => { if (moved) { commit(); renderInspector(); } });
 }
 
-/** Drag a track's name sideways to slide every clip on it, keeping the gaps between them. */
-function startTrackShift(e: PointerEvent, tr: Track) {
-  if (!tr.clips.length) return;
-  const x0 = e.clientX;
+/**
+ * A track's name is its handle. Dragged sideways it slides every clip on the track, keeping the gaps
+ * between them; dragged up or down it moves the track above or below the others, which is the order
+ * they are drawn in.
+ */
+let liftedTrack: string | null = null; // the track being moved up or down
+function startTrackDrag(e: PointerEvent, tr: Track) {
+  const x0 = e.clientX, y0 = e.clientY;
   const starts = new Map(tr.clips.map(c => [c, c.start]));
   const own = new Set(tr.clips);
   const first = Math.min(...starts.values());
-  let moved = false;
+  let mode: 'slide' | 'reorder' | null = null; // settled by which way the drag sets off
   drag(ev => {
-    if (!moved && Math.abs(ev.clientX - x0) < 4) return;
-    moved = true;
-    let d = Math.max(-first, (ev.clientX - x0) / pps); // nothing can start before 0
-    d += snapDelta([...starts].flatMap(([c, s]) => [s + d, s + d + c.dur]), own);
-    d = Math.max(-first, d);
-    for (const [c, s] of starts) c.start = s + d;
+    const dx = ev.clientX - x0, dy = ev.clientY - y0;
+    if (!mode) {
+      if (Math.hypot(dx, dy) < 5) return;
+      mode = Math.abs(dx) > Math.abs(dy) ? 'slide' : 'reorder';
+      if (mode === 'reorder') liftedTrack = tr.id;
+    }
+    if (mode === 'slide') {
+      if (!tr.clips.length) return;
+      let d = Math.max(-first, dx / pps); // nothing can start before 0
+      d += snapDelta([...starts].flatMap(([c, s]) => [s + d, s + d + c.dur]), own);
+      d = Math.max(-first, d);
+      for (const [c, s] of starts) c.start = s + d;
+    } else {
+      // the track takes the place of whichever row the pointer is over
+      const rows = [...tlInner.querySelectorAll<HTMLElement>('.row.track')];
+      let to = rows.findIndex(r => ev.clientY < r.getBoundingClientRect().bottom);
+      if (to < 0) to = rows.length - 1;
+      const from = state.tracks.indexOf(tr);
+      if (to === from) return;
+      state.tracks.splice(from, 1);
+      state.tracks.splice(to, 0, tr);
+    }
     renderTimeline();
-  }, () => { if (moved) { commit(); renderInspector(); } });
+  }, () => {
+    liftedTrack = null;
+    if (mode) { commit(); renderAll(); }
+    else selectTrack(tr); // a plain click on the name selects the track
+  });
 }
 
-const MIN_SPEED = 0.25, MAX_SPEED = 4;
-const TRACK_SPEEDS: [label: string, factor: number][] = [
-  ['Double speed', 2], ['Faster (\u00d71.25)', 1.25], ['Slower (\u00d70.8)', 0.8], ['Half speed', 0.5],
-];
+// What browsers can play. The sliders offer a quarter to four times, for a clip and for its track,
+// and the two multiply, so a clip can reach these limits but never pass them.
+const MIN_SPEED = 1 / 16, MAX_SPEED = 16;
 
 /** After a clip on `track` got longer, push the clips that follow it along just far enough to make room. */
 function makeRoom(track: Track, clip: Clip) {
@@ -1130,18 +1187,21 @@ function setClipSpeed(c: Clip, speed: number) {
   }
 }
 
-/** Speed a whole track up (factor > 1) or slow it down, about its first clip: clips and the gaps between them scale together. */
-function scaleTrack(tr: Track, factor: number) {
-  if (tr.clips.some(c => timed(c) && (speedOf(c) * factor > MAX_SPEED + EPS || speedOf(c) * factor < MIN_SPEED - EPS))) {
-    toast(`A clip on this track would end up faster than ${MAX_SPEED}\u00d7 or slower than ${MIN_SPEED}\u00d7`);
-    return;
-  }
-  const origin = Math.min(...tr.clips.map(c => c.start));
-  for (const c of tr.clips) {
-    c.start = origin + (c.start - origin) / factor;
-    c.dur /= factor;
-    if (timed(c)) c.speed = speedOf(c) * factor;
-    if (c.type === 'shapes' && c.effect === 'highlight') { c.fadeIn /= factor; c.fadeOut /= factor; }
+/**
+ * Set a whole track's speed, about its first clip: clips and the gaps between them scale together.
+ * The track remembers the speed so its slider can show it; clips added afterwards come in at normal speed.
+ */
+function setTrackSpeed(tr: Track, speed: number) {
+  const factor = speed / (tr.speed || 1);
+  tr.speed = speed;
+  if (tr.clips.length && Math.abs(factor - 1) > 1e-9) {
+    const origin = Math.min(...tr.clips.map(c => c.start));
+    for (const c of tr.clips) {
+      c.start = origin + (c.start - origin) / factor;
+      c.dur /= factor;
+      if (timed(c)) c.speed = clamp(speedOf(c) * factor, MIN_SPEED, MAX_SPEED);
+      if (c.type === 'shapes' && c.effect === 'highlight') { c.fadeIn /= factor; c.fadeOut /= factor; }
+    }
   }
   changed();
 }
@@ -1229,7 +1289,6 @@ tlInner.addEventListener('contextmenu', e => {
     e.preventDefault();
     const tr = state.tracks.find(t => t.id === hdr.dataset.track);
     if (tr && !recHere(tr)) openMenu(e.clientX, e.clientY, [
-      ...(tr.clips.length ? TRACK_SPEEDS.map(([label, f]): MenuItem => [label, '', () => scaleTrack(tr, f)]) : []),
       ['Delete track', '', () => deleteTrack(tr)],
     ]);
     return;
@@ -1267,6 +1326,7 @@ tlInner.addEventListener('contextmenu', e => {
 });
 
 function deleteTrack(tr: Track) {
+  if (selectedTrackId === tr.id) selectedTrackId = null;
   state.tracks = state.tracks.filter(t => t !== tr);
   if (!findClip(selectedId)) selectedId = null;
   changed();
