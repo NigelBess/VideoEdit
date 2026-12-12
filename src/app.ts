@@ -41,6 +41,9 @@ let pps = 60;                              // timeline zoom: pixels per second
 let selectedId: string | null = null;      // primary selection (inspector, shape boxes)
 const extraSel = new Set<string>();        // further clips added with Shift+click
 let selectedShapeId: string | null = null; // shape being edited inside the selected shapes clip
+// Was a shape the last thing the user picked (on the preview or in the shape list), as opposed to its clip
+// on the timeline? Decides whether Delete removes the shape or the clip.
+let shapeFocused = false;
 let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
 let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
 interface Take {
@@ -52,6 +55,8 @@ let recording: Take | null = null; // microphone take in progress
 
 const timed = (c: Clip): c is AVClip => c.type === 'video' || c.type === 'audio';
 const mediaOf = (c: MediaClip) => media.get(c.mediaId)!;
+/** How fast a clip plays its source: 2 is double speed. Only video and audio can be anything but 1. */
+const speedOf = (c: Clip) => (timed(c) && c.speed) || 1;
 const allClips = (): Found[] => state.tracks.flatMap(track => track.clips.map(clip => ({ clip, track })));
 const findClip = (id: string | null) => allClips().find(f => f.clip.id === id);
 const projectEnd = () => Math.max(0, ...allClips().map(f => f.clip.start + f.clip.dur));
@@ -411,6 +416,7 @@ function addShapes(effect: EffectKind, track?: Track, at = time) {
   track.clips.push(c);
   selectedId = c.id;
   selectedShapeId = shape.id;
+  shapeFocused = false;
   extraSel.clear();
   changed();
 }
@@ -432,7 +438,7 @@ function splitAtPlayhead() {
     right.id = newId('c');
     right.start = time;
     right.dur = c.dur - left;
-    if (timed(c) && timed(right)) right.in = c.in + left;
+    if (timed(c) && timed(right)) right.in = c.in + left * speedOf(c);
     if (c.link) {
       if (!relink.has(c.link)) relink.set(c.link, newId('l'));
       right.link = relink.get(c.link);
@@ -441,6 +447,18 @@ function splitAtPlayhead() {
     track.clips.push(right);
   }
   changed();
+}
+
+/** Delete whatever was picked last: the shape being edited on the preview, or else the selected clips. */
+function deleteSelection() {
+  const c = selectedShapes();
+  if (!shapeFocused || !c || c.shapes.length < 2) { deleteSelected(); return; } // a clip's only shape goes with its clip
+  const i = c.shapes.findIndex(s => s.id === selectedShapeId);
+  if (i < 0) { deleteSelected(); return; }
+  c.shapes.splice(i, 1);
+  selectedShapeId = c.shapes[Math.min(i, c.shapes.length - 1)].id; // stay on a neighbour, so Delete can be pressed again
+  commit();
+  renderAll();
 }
 
 function deleteSelected() {
@@ -482,6 +500,7 @@ function demergeSelected() {
   for (const { clip: c, track } of sel) {
     if (c.type !== 'video' || c.noAudio) continue;
     const a: MediaClip = { id: newId('c'), type: 'audio', mediaId: c.mediaId, start: c.start, dur: c.dur, in: c.in, volume: c.volume };
+    if (c.speed) a.speed = c.speed;
     const dest = state.tracks.slice(state.tracks.indexOf(track) + 1).find(t => t.kind === 'media' && !overlaps(t, a, a.start))
       || addTrack('media', true);
     dest.clips.push(a);
@@ -493,6 +512,7 @@ function demergeSelected() {
 }
 
 function select(id: string | null, add = false) {
+  shapeFocused = false;
   if (add && id && selectedId && id !== selectedId) {
     extraSel.add(selectedId);
     extraSel.delete(id);
@@ -542,8 +562,9 @@ function syncMedia() {
     const o = clipEls.get(c.id);
     if (!o || !timed(c)) continue;
     const el = o.el;
+    if (el.playbackRate !== speedOf(c)) el.playbackRate = speedOf(c); // pitch is kept, as browsers do by default
     const active = isActive(c);
-    const want = c.in + (time - c.start);
+    const want = c.in + (time - c.start) * speedOf(c);
     if (active && playing) {
       if (el.paused) {
         if (Math.abs(el.currentTime - want) > 0.05) el.currentTime = want;
@@ -593,7 +614,13 @@ function draw() {
   for (let i = state.tracks.length - 1; i >= 0; i--) {
     const tr = state.tracks[i];
     if (tr.kind !== 'shapes' || tr.hidden) continue;
-    for (const c of tr.clips) if (c.type === 'shapes' && c.shapes.length && isActive(c)) effectOf(c).draw(surface, c, time - c.start);
+    for (const c of tr.clips) {
+      if (c.type !== 'shapes' || !c.shapes.length) continue;
+      // The clip being edited is drawn whenever its shape boxes are on screen, and at full strength,
+      // so what is dragged is what is seen: also at the very start of a fade, or with the playhead elsewhere.
+      const editing = !playing && c.id === selectedId;
+      if (editing || isActive(c)) effectOf(c).draw(surface, c, editing ? null : time - c.start);
+    }
   }
 }
 
@@ -660,6 +687,7 @@ overlay.addEventListener('pointerdown', e => {
   const boxId = target.closest<HTMLElement>('.shape-box')?.dataset.shape;
   let shape = c.shapes.find(s => s.id === boxId); // undefined: the drag draws a new shape
   const mode = handle ? 'resize' : shape ? 'move' : 'draw';
+  shapeFocused = true;
   if (shape && shape.id !== selectedShapeId) {
     selectedShapeId = shape.id;
     updateOverlay();
@@ -706,6 +734,7 @@ function drag(move: (ev: PointerEvent) => void, up: (ev: PointerEvent) => void) 
 function clipName(c: Clip) {
   if (c.type === 'shapes') return effectOf(c).label + (c.shapes.length > 1 ? ` ×${c.shapes.length}` : '');
   let name = mediaOf(c).name;
+  if (speedOf(c) !== 1) name += ` ${+speedOf(c).toFixed(2)}\u00d7`;
   if (c.noAudio) name += ' (video only)';
   else if (c.type === 'audio' && mediaOf(c).type === 'video') name += ' (audio)';
   return name;
@@ -748,14 +777,14 @@ function renderTimeline() {
       const name = (c.link ? '\u{1F517} ' : '') + clipName(c);
       const kind = c.type === 'shapes' ? `shapes fx-${c.effect}` : c.type;
       const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
-      const wave = c.type === 'audio' && mediaOf(c).peaks ? waveSvg(mediaOf(c).peaks!, c.in, c.dur) : '';
+      const wave = c.type === 'audio' && mediaOf(c).peaks ? waveSvg(mediaOf(c).peaks!, c.in, c.dur * speedOf(c)) : '';
       const fades = c.type === 'shapes' && c.effect === 'highlight' ? fadeMarks(c) : '';
       return `<div class="clip ${kind}${cls}" data-clip="${c.id}"
         style="left:${c.start * pps}px;width:${Math.max(2, c.dur * pps)}px">
         ${wave}${fades}<div class="h l"></div><span class="label">${esc(name)}</span><div class="h r"></div></div>`;
     }).join('') + (recHere(tr) ? `<div class="clip rec" id="rec-clip"><svg class="wave" viewBox="0 -1 1 2" preserveAspectRatio="none"><path/></svg></div>` : '');
     html += `<div class="row track ${tr.kind}${tr.hidden ? ' off' : ''}">
-      <div class="hdr" data-track="${tr.id}">
+      <div class="hdr" data-track="${tr.id}" title="Drag left or right to slide every clip on this track. Right-click for more.">
         <span class="tname">${esc(tr.name)}</span>
         ${tr.audio ? (recHere(tr)
           ? `<button data-act="rec" data-track="${tr.id}" class="on" title="Stop recording (R)">${icons.stop}</button>`
@@ -811,7 +840,7 @@ function shapesInspector(c: ShapesClip) {
   }).join('')}</div>
     <div class="btn-row"><button data-add-shape="rect">+ Rectangle</button><button data-add-shape="ellipse">+ Circle</button></div>
     <p class="hint">${SHAPE_HINTS[c.effect]}</p>
-    <p class="hint">On the preview: drag a shape to move it, drag a corner to resize, or drag anywhere else to draw another ${SHAPE_NAMES[drawKind].toLowerCase()}.</p>`;
+    <p class="hint">On the preview: drag a shape to move it, drag a corner to resize, or drag anywhere else to draw another ${SHAPE_NAMES[drawKind].toLowerCase()}. <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd> copies the selected shape.</p>`;
   return html;
 }
 
@@ -827,8 +856,9 @@ function renderInspector() {
     <label>Duration (s)<input type="number" data-f="dur" min="${MIN_DUR}" step="0.1" value="${c.dur.toFixed(2)}"></label>`;
   if (c.type === 'shapes') {
     html += shapesInspector(c);
-  } else if (timed(c) && !c.noAudio) {
-    html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
+  } else if (timed(c)) {
+    html += `<label>Speed (&times;)<input type="number" data-f="speed" min="${MIN_SPEED}" max="${MAX_SPEED}" step="0.05" value="${+speedOf(c).toFixed(2)}"></label>`;
+    if (!c.noAudio) html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
   }
   const mates = linkMates(c).length;
   if (mates) html += `<p class="hint">Merged with ${mates} other clip${mates > 1 ? 's' : ''}: they move, split and delete together. Right-click the clip to unmerge.</p>`;
@@ -856,11 +886,13 @@ inspector.addEventListener('change', e => {
   if (!f || !field) return;
   const { clip: c, track } = f;
   const v = +input.value;
-  if (field === 'start' && isFinite(v)) {
+  if (field === 'speed' && isFinite(v) && v > 0) {
+    setClipSpeed(c, v);
+  } else if (field === 'start' && isFinite(v)) {
     c.start = resolve(track, c, Math.max(0, v));
   } else if (field === 'dur' && isFinite(v)) {
     const next = Math.min(Infinity, ...track.clips.filter(o => o !== c && o.start >= c.start).map(o => o.start));
-    const srcLeft = timed(c) ? mediaOf(c).duration - c.in : Infinity;
+    const srcLeft = timed(c) ? (mediaOf(c).duration - c.in) / speedOf(c) : Infinity;
     c.dur = clamp(v, MIN_DUR, Math.min(next - c.start, srcLeft));
   } else if (!applyControl(c, input)) {
     return;
@@ -887,8 +919,37 @@ inspector.addEventListener('click', e => {
   } else if (pick) {
     selectedShapeId = pick;
   } else return;
+  shapeFocused = true;
   renderAll();
 });
+
+// Copy and paste of shapes on the preview. The copy is kept here, not on the system clipboard, and
+// can be pasted into any shapes clip: the same one, or another to line shapes up across clips.
+let copiedShape: Shape | null = null;
+function copyShape() {
+  const shape = selectedShapes()?.shapes.find(s => s.id === selectedShapeId);
+  if (!shape) return false;
+  copiedShape = { ...shape };
+  return true;
+}
+function pasteShape() {
+  const c = selectedShapes();
+  if (!c || !copiedShape) return false;
+  const shape: Shape = { ...copiedShape, id: newId('s') };
+  // step it down and right until it isn't sitting exactly on a shape that is already there
+  while (c.shapes.some(s => Math.abs(s.x - shape.x) < 1e-4 && Math.abs(s.y - shape.y) < 1e-4)) {
+    shape.x = Math.min(shape.x + 0.03, 1 - shape.w);
+    shape.y = Math.min(shape.y + 0.03, 1 - shape.h);
+    if (shape.x >= 1 - shape.w - 1e-4 && shape.y >= 1 - shape.h - 1e-4) break; // nowhere further to go
+  }
+  c.shapes.push(shape);
+  selectedShapeId = shape.id;
+  shapeFocused = true;
+  drawKind = shape.kind;
+  commit();
+  renderAll();
+  return true;
+}
 
 function renderAll() {
   renderTimeline();
@@ -929,6 +990,10 @@ tlInner.addEventListener('pointerdown', e => {
     select(id, e.shiftKey);
     if (fade) startFade(id, fade.classList.contains('in') ? 'fadeIn' : 'fadeOut');
     else if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
+  } else if (target.closest('.hdr[data-track]')) {
+    e.preventDefault();
+    const tr = state.tracks.find(t => t.id === target.closest<HTMLElement>('.hdr')!.dataset.track);
+    if (tr) startTrackShift(e, tr);
   } else if (target.closest('.lane')) {
     e.preventDefault();
     if (!target.closest('.ruler')) select(null);
@@ -975,6 +1040,69 @@ function startMove(e: PointerEvent, id: string) {
   }, () => { if (moved) { commit(); renderInspector(); } });
 }
 
+/** Drag a track's name sideways to slide every clip on it, keeping the gaps between them. */
+function startTrackShift(e: PointerEvent, tr: Track) {
+  if (!tr.clips.length) return;
+  const x0 = e.clientX;
+  const starts = new Map(tr.clips.map(c => [c, c.start]));
+  const own = new Set(tr.clips);
+  const first = Math.min(...starts.values());
+  let moved = false;
+  drag(ev => {
+    if (!moved && Math.abs(ev.clientX - x0) < 4) return;
+    moved = true;
+    let d = Math.max(-first, (ev.clientX - x0) / pps); // nothing can start before 0
+    d += snapDelta([...starts].flatMap(([c, s]) => [s + d, s + d + c.dur]), own);
+    d = Math.max(-first, d);
+    for (const [c, s] of starts) c.start = s + d;
+    renderTimeline();
+  }, () => { if (moved) { commit(); renderInspector(); } });
+}
+
+const MIN_SPEED = 0.25, MAX_SPEED = 4;
+const TRACK_SPEEDS: [label: string, factor: number][] = [
+  ['Double speed', 2], ['Faster (\u00d71.25)', 1.25], ['Slower (\u00d70.8)', 0.8], ['Half speed', 0.5],
+];
+
+/** After a clip on `track` got longer, push the clips that follow it along just far enough to make room. */
+function makeRoom(track: Track, clip: Clip) {
+  let end = clip.start + clip.dur;
+  for (const o of track.clips.filter(o => o !== clip && o.start >= clip.start - EPS).sort((a, b) => a.start - b.start)) {
+    if (o.start >= end - EPS) break;
+    o.start = end;
+    end = o.start + o.dur;
+  }
+}
+
+/** Set how fast a video or audio clip plays. Clips merged with it change by the same factor, so they stay in step. */
+function setClipSpeed(c: Clip, speed: number) {
+  if (!timed(c)) return;
+  const factor = clamp(speed, MIN_SPEED, MAX_SPEED) / speedOf(c);
+  for (const { clip: g, track } of [findClip(c.id)!, ...linkMates(c)]) {
+    if (!timed(g)) continue;
+    const s = clamp(speedOf(g) * factor, MIN_SPEED, MAX_SPEED);
+    g.dur = Math.max(MIN_DUR, g.dur * speedOf(g) / s);
+    g.speed = s;
+    makeRoom(track, g);
+  }
+}
+
+/** Speed a whole track up (factor > 1) or slow it down, about its first clip: clips and the gaps between them scale together. */
+function scaleTrack(tr: Track, factor: number) {
+  if (tr.clips.some(c => timed(c) && (speedOf(c) * factor > MAX_SPEED + EPS || speedOf(c) * factor < MIN_SPEED - EPS))) {
+    toast(`A clip on this track would end up faster than ${MAX_SPEED}\u00d7 or slower than ${MIN_SPEED}\u00d7`);
+    return;
+  }
+  const origin = Math.min(...tr.clips.map(c => c.start));
+  for (const c of tr.clips) {
+    c.start = origin + (c.start - origin) / factor;
+    c.dur /= factor;
+    if (timed(c)) c.speed = speedOf(c) * factor;
+    if (c.type === 'shapes' && c.effect === 'highlight') { c.fadeIn /= factor; c.fadeOut /= factor; }
+  }
+  changed();
+}
+
 /** Drag a fade dot along a highlight clip to set how long the fade at that end lasts. */
 function startFade(id: string, which: 'fadeIn' | 'fadeOut') {
   const c = findClip(id)!.clip;
@@ -1002,13 +1130,13 @@ function startTrim(id: string, side: 'l' | 'r') {
     let t = pointerTime(ev);
     t += snapDelta([t], new Set([c]));
     if (side === 'l') {
-      const lo = timed(c) ? Math.max(prevEnd, c.start - c.in) : prevEnd;
+      const lo = timed(c) ? Math.max(prevEnd, c.start - c.in / speedOf(c)) : prevEnd;
       t = clamp(t, lo, end0 - MIN_DUR);
-      if (timed(c)) c.in = Math.max(0, c.in + t - c.start);
+      if (timed(c)) c.in = Math.max(0, c.in + (t - c.start) * speedOf(c));
       c.start = t;
       c.dur = end0 - t;
     } else {
-      const hi = timed(c) ? Math.min(nextStart, c.start + srcDur - c.in) : nextStart;
+      const hi = timed(c) ? Math.min(nextStart, c.start + (srcDur - c.in) / speedOf(c)) : nextStart;
       t = clamp(t, c.start + MIN_DUR, hi);
       c.dur = t - c.start;
     }
@@ -1057,7 +1185,10 @@ tlInner.addEventListener('contextmenu', e => {
   if (hdr) { // the track's name
     e.preventDefault();
     const tr = state.tracks.find(t => t.id === hdr.dataset.track);
-    if (tr && !recHere(tr)) openMenu(e.clientX, e.clientY, [['Delete track', '', () => deleteTrack(tr)]]);
+    if (tr && !recHere(tr)) openMenu(e.clientX, e.clientY, [
+      ...(tr.clips.length ? TRACK_SPEEDS.map(([label, f]): MenuItem => [label, '', () => scaleTrack(tr, f)]) : []),
+      ['Delete track', '', () => deleteTrack(tr)],
+    ]);
     return;
   }
   const el = (e.target as HTMLElement).closest<HTMLElement>('.clip');
@@ -1388,7 +1519,7 @@ $('#btn-export').onclick = exportVideo;
 $('#btn-cancel-export').onclick = () => finishExport(true);
 $('#btn-play').onclick = () => (playing ? pause() : play());
 $('#btn-split').onclick = splitAtPlayhead;
-$('#btn-delete').onclick = deleteSelected;
+$('#btn-delete').onclick = deleteSelection;
 
 /** The nearest clip start or end after (dir 1) or before (dir -1) the playhead; the playhead's own time if there is none. */
 function clipEdge(dir: 1 | -1) {
@@ -1402,6 +1533,8 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === 'escape') closeMenu();
   if (e.ctrlKey || e.metaKey) {
+    if (k === 'c' && copyShape()) e.preventDefault();
+    if (k === 'v' && pasteShape()) e.preventDefault();
     if (k === 's') { e.preventDefault(); saveProjectFile(); }
     if (k === 'o') { e.preventDefault(); openInput.click(); }
     if (k === 'z') { e.preventDefault(); restore(hIndex + (e.shiftKey ? 1 : -1)); }
@@ -1415,7 +1548,7 @@ document.addEventListener('keydown', e => {
   else if (k === 'h') addShapes('highlight');
   else if (k === 'g') mergeSelected();
   else if (k === 'u') demergeSelected();
-  else if (k === 'delete' || k === 'backspace') deleteSelected();
+  else if (k === 'delete' || k === 'backspace') deleteSelection();
   else if (k === 'arrowleft') { e.preventDefault(); seek(e.shiftKey ? clipEdge(-1) : time - 1 / FPS); }
   else if (k === 'arrowright') { e.preventDefault(); seek(e.shiftKey ? clipEdge(1) : time + 1 / FPS); }
   else if (k === 'home') seek(0);

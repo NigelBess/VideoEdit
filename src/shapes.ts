@@ -30,8 +30,11 @@ export interface ShapeEffect<C extends ShapesClip = ShapesClip> {
   readonly controls: readonly Control<C>[];
   defaults(): Params<C>;
   /** Apply the effect to whatever is already on the surface. */
-  /** `at` is how far into the clip the frame being drawn is, in seconds. */
-  draw(surface: Surface, clip: C, at: number): void;
+  /**
+   * `at` is how far into the clip the frame being drawn is, in seconds; null while the clip is being
+   * edited, when it should show at full strength whatever the time.
+   */
+  draw(surface: Surface, clip: C, at: number | null): void;
 }
 
 // ---------------------------------------------------------------- geometry
@@ -120,7 +123,7 @@ const highlight: ShapeEffect<HighlightClip> = {
   ],
   defaults: () => ({ effect: 'highlight', dim: 0.45, feather: 120, fadeIn: 0.3, fadeOut: 0.3 }),
   draw({ ctx, W, H }, c, at) {
-    const dim = c.dim * fadeLevel(c, at);
+    const dim = c.dim * (at === null ? 1 : fadeLevel(c, at));
     if (dim <= 0) return;
     // The mask is a sheet of translucent black with the shapes punched out of it. Each shape is
     // grown by the feather width before it is blurred, so the fade lies outside the shape and what

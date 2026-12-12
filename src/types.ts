@@ -16,7 +16,11 @@ interface MediaClipBase extends ClipBase {
   /** A video clip whose audio was detached into its own clip. */
   noAudio?: boolean;
 }
-export interface AVClip extends MediaClipBase { type: 'video' | 'audio' }
+export interface AVClip extends MediaClipBase {
+  type: 'video' | 'audio';
+  /** Playback speed: 2 plays the source twice as fast, in half the time. Absent means 1. */
+  speed?: number;
+}
 export interface ImageClip extends MediaClipBase { type: 'image' }
 export type MediaClip = AVClip | ImageClip;
 
