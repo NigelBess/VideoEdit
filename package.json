@@ -1,6 +1,6 @@
 {
   "name": "wryshot",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "scripts": {
     "build": "esbuild src/app.ts --bundle --format=iife --target=es2020 --sourcemap --loader:.svg=text --outfile=dist/app.js",

@@ -266,7 +266,13 @@ function ensureAudio() {
 }
 
 // Every video/audio clip owns its own element so cuts can be pre-seeked and play back seamlessly.
-interface ClipEl { el: HTMLVideoElement | HTMLAudioElement; src: MediaElementAudioSourceNode; gain: GainNode }
+interface ClipEl {
+  el: HTMLVideoElement | HTMLAudioElement; src: MediaElementAudioSourceNode; gain: GainNode;
+  /** While playing: the media time the element was sent ahead to, where it waits for the playhead. */
+  cue?: number;
+  /** Seconds ahead of the playhead to send it; grows when its seeks turn out slower than that. */
+  lead: number;
+}
 const clipEls = new Map<string, ClipEl>();
 function syncElements() {
   const live = new Set<string>();
@@ -283,7 +289,7 @@ function syncElements() {
     const gain = actx.createGain();
     gain.gain.value = 0;
     src.connect(gain).connect(master);
-    clipEls.set(clip.id, { el, src, gain });
+    clipEls.set(clip.id, { el, src, gain, lead: 0.3 });
   }
   for (const [id, o] of clipEls) {
     if (live.has(id)) continue;
@@ -574,7 +580,15 @@ function setPlayIcon() {
   btn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
 }
 
-/** Drive every clip's media element toward where the playhead says it should be. */
+/**
+ * Drive every clip's media element toward where the playhead says it should be.
+ *
+ * The playhead never waits for an element, and a seek takes time (a long time in footage with few
+ * keyframes), so an element that is out of place during playback is not sent to where the playhead is:
+ * by the time it got there it would be behind again, be sent again, and stay silent for as long as that
+ * went on. It is sent a little ahead instead, waits there, and starts when the playhead arrives. If the
+ * seek is still not done by then, the next one allows twice as long.
+ */
 function syncMedia() {
   for (const { clip: c, track } of allClips()) {
     const o = clipEls.get(c.id);
@@ -584,13 +598,26 @@ function syncMedia() {
     const active = isActive(c);
     const want = c.in + (time - c.start) * speedOf(c);
     if (active && playing) {
-      if (el.paused) {
-        if (Math.abs(el.currentTime - want) > 0.05) el.currentTime = want;
-        el.play().catch(() => {});
+      const sp = speedOf(c);
+      const cueAhead = () => { el.pause(); o.cue = want + o.lead * sp; el.currentTime = o.cue; };
+      if (o.cue !== undefined) {
+        const ahead = (o.cue - want) / sp; // seconds until the playhead reaches where the element waits
+        const ready = !el.seeking && el.readyState >= 2;
+        if (ahead < -0.1 || ahead > o.lead + 0.5) { // the seek took longer than allowed for, or the playhead jumped
+          if (!ready && ahead < 0) o.lead = Math.min(4, o.lead * 2);
+          cueAhead();
+        } else if (ready && ahead <= 0.01) {
+          o.cue = undefined;
+          el.play().catch(() => {});
+        }
+      } else if (el.paused) {
+        if (el.seeking || Math.abs(el.currentTime - want) > 0.05) cueAhead();
+        else el.play().catch(() => {});
       } else if (Math.abs(el.currentTime - want) > 0.25) {
-        el.currentTime = want;
+        cueAhead();
       }
     } else {
+      o.cue = undefined;
       if (!el.paused) el.pause();
       if (!el.seeking) {
         if (active) {
