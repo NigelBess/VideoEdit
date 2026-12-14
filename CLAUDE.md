@@ -20,6 +20,7 @@ A video editor that runs entirely in the browser. [README.md](README.md) covers 
 
 ## Rules that are not about design
 
+- **Playback is the export, frame for frame.** Never play with a track missing, silent or out of step with the others. If a clip under the playhead is not ready, the playhead waits for it (see `syncMedia` in [src/app.ts](src/app.ts)); it is never skipped or left to catch up.
 - **Pushing to `master` deploys to production.** Don't push without being asked.
 - **The version must be ahead of what is live whenever the code is.** The version in [package.json](package.json) is shown beside the name at the top of the page, so the owner can tell what is live. Every time you change the app, check the last pushed version with `git fetch origin && git show origin/master:package.json` and compare:
   - If the local version is the same as the pushed one, a change has been made since the last pushed version: increment it now, as part of the same change. Don't wait to be asked, and don't leave it for the commit.

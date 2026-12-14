@@ -34,9 +34,12 @@ class VideoEditStack extends cdk.Stack {
     });
 
     // Uploads infra/site (made by `npm run site`) and clears the CDN's copies so the new version shows at once.
+    // "no-cache" makes browsers ask whether their copy is still current before using it (a cheap check that
+    // downloads nothing when it is); without it they guess, and keep showing an old version for hours.
     new s3deploy.BucketDeployment(this, 'DeploySite', {
       sources: [s3deploy.Source.asset(fileURLToPath(new URL('./site', import.meta.url)))],
       destinationBucket: bucket,
+      cacheControl: [s3deploy.CacheControl.noCache()],
       distribution,
     });
 
