@@ -1,3 +1,5 @@
+import { compose } from './compose';
+import { CannotRender, planExport, type ExportPlan } from './exportEngine';
 import { icons } from './icons';
 import { PROJECT_EXT, packProject, unpackProject } from './projectFile';
 import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
@@ -46,7 +48,7 @@ let selectedShapeId: string | null = null; // shape being edited inside the sele
 // on the timeline? Decides whether Delete removes the shape or the clip.
 let shapeFocused = false;
 let drawKind: ShapeKind = 'rect';          // what dragging on empty preview draws
-let exporting: { rec: MediaRecorder; end: number; cancelled: boolean } | null = null;
+let exporting: { end: number; cancel(): void; live?: boolean; rec?: MediaRecorder } | null = null; // `live`: recorded as it plays
 interface Take {
   rec: MediaRecorder; start: number; trackId: string;
   // what the microphone is hearing, for the waveform drawn while the take grows
@@ -603,56 +605,52 @@ function syncMedia() {
 
 // ---------------------------------------------------------------- compositing
 function draw() {
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, W, H);
-  const surface = { ctx, canvas, W, H };
-  // Bottom track first, so upper tracks cover lower ones. An effect track works on whatever the
-  // tracks beneath it have drawn, so a blur placed under a video track leaves that video sharp.
-  for (let i = state.tracks.length - 1; i >= 0; i--) {
-    const tr = state.tracks[i];
-    if (tr.hidden) continue;
-    for (const c of tr.clips) {
-      if (c.type === 'shapes') {
-        if (!c.shapes.length) continue;
-        // The clip being edited is drawn whenever its shape boxes are on screen, and at full strength,
-        // so what is dragged is what is seen: also at the very start of a fade, or with the playhead elsewhere.
-        const editing = !playing && c.id === selectedId;
-        if (editing || isActive(c)) effectOf(c).draw(surface, c, editing ? null : time - c.start);
-        continue;
-      }
-      if (!isActive(c)) continue;
-      let src: CanvasImageSource, sw: number, sh: number;
-      if (c.type === 'video') {
-        const el = clipEls.get(c.id)?.el;
-        if (!(el instanceof HTMLVideoElement) || el.readyState < 1 || !el.videoWidth) continue;
-        src = el; sw = el.videoWidth; sh = el.videoHeight;
-      } else if (c.type === 'image') {
-        const m = mediaOf(c);
-        if (!m.img) continue;
-        src = m.img; sw = m.width; sh = m.height;
-      } else continue;
-      const s = Math.min(W / sw, H / sh);
-      ctx.drawImage(src, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
+  compose({ ctx, canvas, W, H }, state.tracks, time, c => {
+    if (c.type === 'image') {
+      const m = mediaOf(c);
+      return m.img ? { w: m.width, h: m.height, paint: (g, x, y, w, h) => g.drawImage(m.img!, x, y, w, h) } : null;
     }
-  }
+    const el = clipEls.get(c.id)?.el;
+    if (!(el instanceof HTMLVideoElement) || el.readyState < 1 || !el.videoWidth) return null;
+    return { w: el.videoWidth, h: el.videoHeight, paint: (g, x, y, w, h) => g.drawImage(el, x, y, w, h) };
+  }, playing ? null : selectedId);
 }
 
-function tick() {
+/** One frame of the editor: advance the playhead, drive the media, redraw. */
+function step() {
   if (playing) {
     time = playT0 + (performance.now() - playWall0) / 1000;
     const end = projectEnd();
     if (time >= end && !recording) {
       time = end;
       pause();
-      if (exporting) finishExport(false);
+      if (exporting?.live) finishExport();
     }
   }
   syncMedia();
   draw();
   updatePlayhead();
   updateTake();
-  if (exporting) exportProgress.value = time / exporting.end;
+  if (exporting?.live) exportProgress.value = time / exporting.end;
+}
+function tick() {
+  step();
   requestAnimationFrame(tick);
+}
+
+// Browsers stop animation frames, and slow timers to a crawl, in a tab that isn't visible, which
+// would freeze an export the moment you looked at something else. A worker's timer keeps its pace,
+// so while an export is being recorded (the fallback) one stands in for the animation frames whenever
+// the tab is hidden. It can't rescue everything: Chrome pauses a video that has no sound in a hidden tab.
+let ticker: Worker | null = null;
+function startTicker() {
+  if (ticker) return;
+  ticker = new Worker(URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${1000 / 60})`], { type: 'text/javascript' })));
+  ticker.onmessage = () => { if (document.hidden) step(); };
+}
+function stopTicker() {
+  ticker?.terminate();
+  ticker = null;
 }
 
 // ---------------------------------------------------------------- project size / stage
@@ -1064,6 +1062,17 @@ tlInner.addEventListener('pointerdown', e => {
     const fade = target.closest('.fade');
     const handle = target.closest('.h');
     const side = handle && (handle.classList.contains('l') ? 'l' : 'r');
+    if (!fade && !side && !e.shiftKey && selectedIds().length > 1 && selectedIds().includes(id)) {
+      // Pressing on one of several selected clips drags them all. The selection is kept; only a
+      // plain click (press and release without moving) narrows it down to this clip.
+      extraSel.add(selectedId!);
+      extraSel.delete(id);
+      selectedId = id;
+      shapeFocused = false;
+      renderAll();
+      startMove(e, id, () => select(id));
+      return;
+    }
     select(id, e.shiftKey);
     if (fade) startFade(id, fade.classList.contains('in') ? 'fadeIn' : 'fadeOut');
     else if (side) startTrim(id, side); else if (!e.shiftKey) startMove(e, id);
@@ -1079,7 +1088,8 @@ tlInner.addEventListener('pointerdown', e => {
   }
 });
 
-function startMove(e: PointerEvent, id: string) {
+/** Drag a clip, taking along the other selected clips and anything merged with any of them. `onClick` runs if it never moved. */
+function startMove(e: PointerEvent, id: string, onClick?: () => void) {
   const grab = pointerTime(e) - findClip(id)!.clip.start;
   const x0 = e.clientX, y0 = e.clientY;
   let moved = false;
@@ -1089,7 +1099,9 @@ function startMove(e: PointerEvent, id: string) {
     const { clip: c, track } = findClip(id)!;
     const lane = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>('.lane[data-track]');
     const over = lane && state.tracks.find(t => t.id === lane.dataset.track);
-    const mates = linkMates(c);
+    // everything that moves with the grabbed clip: the rest of the selection, and whatever is merged with any of it
+    const picked = selectedIds().map(i => findClip(i)!);
+    const mates = [...new Map([...picked, ...picked.flatMap(f => linkMates(f.clip)), ...linkMates(c)].map(f => [f.clip, f])).values()].filter(f => f.clip !== c);
     const group = new Set([c, ...mates.map(m => m.clip)]);
     const target = over && over.kind === track.kind && over.effect === track.effect && !mates.some(m => m.track === over) ? over : track;
     const moveTo = (dest: Track) => {
@@ -1103,7 +1115,7 @@ function startMove(e: PointerEvent, id: string) {
       moveTo(target);
       c.start = resolve(target, c, Math.max(0, s));
     } else {
-      // A merged group keeps its internal offsets, so it only moves when every member fits.
+      // A group keeps its internal offsets, so it only moves when every member fits.
       const d = Math.max(s - c.start, -Math.min(...[...group].map(g => g.start)));
       const fits = (tr: Track) => !overlaps(tr, c, c.start + d, group)
         && mates.every(m => !overlaps(m.track, m.clip, m.clip.start + d, group));
@@ -1114,7 +1126,7 @@ function startMove(e: PointerEvent, id: string) {
       }
     }
     renderTimeline();
-  }, () => { if (moved) { commit(); renderInspector(); } });
+  }, () => { if (moved) { commit(); renderInspector(); } else onClick?.(); });
 }
 
 /**
@@ -1402,21 +1414,74 @@ document.addEventListener('drop', e => {
 });
 
 // ---------------------------------------------------------------- export
+// Export renders the timeline frame by frame (see exportEngine.ts). Where the browser or one of the
+// files can't do that, it falls back to recording the timeline as it plays.
+const exportNote = $('#export-note');
 async function exportVideo() {
   const end = projectEnd();
   if (end <= 0) { toast('Nothing on the timeline to export'); return; }
-  if (!window.MediaRecorder) { toast('This browser has no MediaRecorder'); return; }
+  if (exporting || !exportModal.hidden) return;
   if (recording) stopRecording();
-  const mime = ['video/mp4;codecs="avc1.640033,mp4a.40.2"', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
-    .find(t => MediaRecorder.isTypeSupported(t));
-  if (!mime) { toast('No supported recording format'); return; }
-
   pause();
   select(null);
-  ensureAudio();
-  await actx.resume();
+
+  let plan: ExportPlan;
+  try {
+    plan = await planExport({ tracks: state.tracks, media, width: W, height: H, end });
+  } catch (err) {
+    if (!(err instanceof CannotRender)) console.error(err);
+    recordExport(end);
+    return;
+  }
+  let file: FileSystemFileHandle | null = null;
+  const picker = (window as any).showSaveFilePicker;
+  if (picker) { // written straight to disk as it is made, so a long video never has to fit in memory
+    try {
+      file = await picker({ suggestedName: fileName.replace(/\.[^.]*$/, '') + '.mp4', types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }] });
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') { plan.dispose(); return; } // the file dialog was cancelled
+    }
+  }
+  const abort = new AbortController();
+  exporting = { end, cancel: () => abort.abort() };
+  exportNote.textContent = `Rendering every frame at ${W}\u00d7${H}, ${plan.fps} frames a second. You can use other tabs meanwhile.`;
   exportProgress.value = 0;
   exportModal.hidden = false;
+  try {
+    const blob = await plan.run(file, done => { exportProgress.value = done; }, abort.signal);
+    if (blob) download(blob, 'export.mp4');
+    toast(file ? `Exported ${file.name}` : 'Exported', false);
+  } catch (err) {
+    if (file) (file as any).remove?.().catch(() => {}); // don't leave half a video behind
+    if ((err as Error).name !== 'AbortError') { console.error(err); toast("Couldn't export: " + (err as Error).message); }
+  } finally {
+    plan.dispose();
+    exporting = null;
+    exportModal.hidden = true;
+  }
+}
+
+function download(blob: Blob, name: string) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+/** The fallback: play the timeline and record the canvas and the speakers as it goes. */
+async function recordExport(end: number) {
+  if (!window.MediaRecorder) { toast("This browser can't export video"); return; }
+  const mime = ['video/mp4;codecs="avc1.640033,mp4a.40.2"', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  if (!mime) { toast("This browser can't export video"); return; }
+
+  ensureAudio();
+  await actx.resume();
+  exportNote.textContent = 'This browser can only record the timeline as it plays, so this takes as long as the video. Keep this tab visible.';
+  exportProgress.value = 0;
+  exportModal.hidden = false;
+  startTicker();
 
   // Park on the first frame and wait for the clips there to be decoded before rolling.
   seek(0);
@@ -1435,31 +1500,29 @@ async function exportVideo() {
 
   const stream = canvas.captureStream(FPS);
   for (const tr of streamDest.stream.getAudioTracks()) stream.addTrack(tr);
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: Math.max(12e6, W * H * FPS * 0.4), audioBitsPerSecond: 256e3 });
   const chunks: Blob[] = [];
-  const ex = exporting = { rec, end, cancelled: false };
+  let cancelled = false;
+  exporting = { end, live: true, cancel: () => { cancelled = true; finishExport(); } };
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   rec.onstop = () => {
     stream.getVideoTracks().forEach(t => t.stop());
-    if (ex.cancelled) return;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob(chunks, { type: mime.split(';')[0] }));
-    a.download = 'export.' + (mime.startsWith('video/mp4') ? 'mp4' : 'webm');
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    if (!cancelled) download(new Blob(chunks, { type: mime.split(';')[0] }), 'export.' + (mime.startsWith('video/mp4') ? 'mp4' : 'webm'));
   };
+  exporting.rec = rec;
   rec.start(1000);
   play();
 }
 
-function finishExport(cancelled: boolean) {
+/** End a recorded export: the timeline has played out, or it was cancelled. */
+function finishExport() {
   exportModal.hidden = true;
+  stopTicker();
   const ex = exporting;
   if (!ex) return;
   exporting = null;
-  ex.cancelled = cancelled;
   pause();
-  ex.rec.stop();
+  ex.rec?.stop();
 }
 
 // ---------------------------------------------------------------- microphone recording
@@ -1627,7 +1690,7 @@ $<HTMLSelectElement>('#sel-size').onchange = e => {
 $('#btn-undo').onclick = () => restore(hIndex - 1);
 $('#btn-redo').onclick = () => restore(hIndex + 1);
 $('#btn-export').onclick = exportVideo;
-$('#btn-cancel-export').onclick = () => finishExport(true);
+$('#btn-cancel-export').onclick = () => { if (exporting) exporting.cancel(); else exportModal.hidden = true; };
 $('#btn-play').onclick = () => (playing ? pause() : play());
 $('#btn-split').onclick = splitAtPlayhead;
 $('#btn-delete').onclick = deleteSelection;

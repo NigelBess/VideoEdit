@@ -22,7 +22,9 @@ npm run watch       # rebuilds dist/app.js whenever src/ changes
 
 Then open `index.html`. `npm run typecheck` checks the types; `npm run build` builds once.
 
-- [src/app.ts](src/app.ts): the editor (timeline, playback, export).
+- [src/app.ts](src/app.ts): the editor (timeline, playback).
+- [src/compose.ts](src/compose.ts): draws one frame of the timeline; the preview and the export both go through it.
+- [src/exportEngine.ts](src/exportEngine.ts): export. Renders every frame at the project's size and frame rate, faster than real time, and mixes the sound offline, using WebCodecs through [mediabunny](https://mediabunny.dev). Browsers without WebCodecs fall back to recording the timeline as it plays (in app.ts).
 - [src/shapes.ts](src/shapes.ts): the blur, highlight and solid colour effects.
 - [src/types.ts](src/types.ts): the shape of a saved project.
 
