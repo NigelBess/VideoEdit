@@ -1,6 +1,7 @@
 import { compose } from './compose';
 import { CannotRender, planExport, type ExportPlan } from './exportEngine';
 import { icons } from './icons';
+import { peaksOfFile } from './peaks';
 import { PROJECT_EXT, packProject, unpackProject } from './projectFile';
 import { EFFECTS, SHAPE_NAMES, effectOf, newShape, newShapesClip } from './shapes';
 import { version } from '../package.json';
@@ -788,6 +789,7 @@ function renderTimeline() {
       const name = (c.link ? '\u{1F517} ' : '') + clipName(c);
       const kind = c.type === 'shapes' ? `shapes fx-${c.effect}` : c.type;
       const cls = selIds.includes(c.id) ? ' sel' : selLinks.has(c.link) ? ' linked' : '';
+      if (c.type === 'audio') wantPeaks(mediaOf(c));
       const wave = c.type === 'audio' && mediaOf(c).peaks ? waveSvg(mediaOf(c).peaks!, c.in, c.dur * speedOf(c)) : '';
       const fades = c.type === 'shapes' && c.effect === 'highlight' ? fadeMarks(c) : '';
       return `<div class="clip ${kind}${cls}" data-clip="${c.id}"
@@ -1553,6 +1555,32 @@ function wavePath(peaks: number[]) {
 /** The waveform of the part of a media file a clip plays, stretched to fill the clip. */
 function waveSvg(peaks: number[], from: number, dur: number) {
   return `<svg class="wave" viewBox="${from * PEAK_RATE} -1 ${Math.max(dur * PEAK_RATE, 0.01)} 2" preserveAspectRatio="none"><path d="${wavePath(peaks)}"/></svg>`;
+}
+const peaksAsked = new Set<string>();
+/**
+ * Every audio clip shows a waveform. Sound files get theirs at import; anything else an audio clip can
+ * play (the sound detached from a video, a file too big to decode whole) gets it here, the first time
+ * such a clip is drawn, and it is kept with the stored media so it is worked out only once.
+ */
+function wantPeaks(m: Media | undefined) {
+  if (!m || m.peaks || peaksAsked.has(m.id)) return;
+  peaksAsked.add(m.id);
+  (async () => {
+    const peaks = await peaksOfFile(await (await fetch(m.url)).blob(), PEAK_RATE);
+    if (!peaks.length || media.get(m.id) !== m) return;
+    m.peaks = peaks;
+    mediaStore('readwrite', st => {
+      const got = st.get(m.id);
+      got.onsuccess = () => { if (got.result) st.put({ ...got.result, peaks }); };
+      return got;
+    }).catch(() => {});
+    // add the waveform to the clips already on screen, without redrawing the timeline under a drag
+    for (const { clip: c } of allClips()) {
+      if (c.type !== 'audio' || c.mediaId !== m.id) continue;
+      const el = document.querySelector(`.clip[data-clip="${c.id}"]`);
+      if (el && !el.querySelector('.wave')) el.insertAdjacentHTML('afterbegin', waveSvg(peaks, c.in, c.dur * speedOf(c)));
+    }
+  })().catch(err => console.warn('no waveform for', m.name, err));
 }
 
 /** While recording: grow the take's clip to the playhead and add what the microphone just heard to its waveform. */
