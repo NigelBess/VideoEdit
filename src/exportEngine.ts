@@ -44,7 +44,7 @@ export async function planExport(job: ExportJob): Promise<ExportPlan> {
   const sources = new Map<string, Source>();
   const dispose = () => inputs.forEach(i => i.dispose());
   const timedClips = tracks.flatMap(tr => tr.clips.flatMap(c => (c.type === 'video' || c.type === 'audio' ? [{ c, tr }] : [])));
-  const audible = timedClips.filter(({ c, tr }) => !tr.muted && !c.noAudio && c.volume > 0);
+  const audible = timedClips.filter(({ c, tr }) => !tr.muted && !c.noAudio && c.volume * (tr.volume ?? 1) > 0);
   let fps = 30;
   try {
     for (const id of new Set(timedClips.map(x => x.c.mediaId))) {
@@ -90,7 +90,7 @@ export async function planExport(job: ExportJob): Promise<ExportPlan> {
       if (sound) output.addAudioTrack(sound);
 
       const frames = Math.max(1, Math.ceil(end * fps - 1e-6));
-      const mixer = sound ? new Mixer(sounding.map(({ c }) => ({ clip: c, track: sources.get(c.mediaId)!.audio! })), Math.round(end * RATE)) : null;
+      const mixer = sound ? new Mixer(sounding.map(({ c, tr }) => ({ clip: c, gain: c.volume * (tr.volume ?? 1), track: sources.get(c.mediaId)!.audio! })), Math.round(end * RATE)) : null;
       const readers = new Map<string, AsyncGenerator<VideoSample | null, void, unknown>>();
       const stop = () => { if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError'); };
       try {
@@ -168,10 +168,10 @@ const breathe = () => new Promise<void>(res => {
 class Mixer {
   time = 0; // seconds mixed so far
   private at = 0; // samples mixed so far
-  private voices: { clip: AVClip; from: number; to: number; feed: Feed | null; make: () => Feed }[];
-  constructor(clips: { clip: AVClip; track: InputAudioTrack }[], private total: number) {
-    this.voices = clips.map(({ clip, track }) => ({
-      clip,
+  private voices: { clip: AVClip; gain: number; from: number; to: number; feed: Feed | null; make: () => Feed }[];
+  constructor(clips: { clip: AVClip; gain: number; track: InputAudioTrack }[], private total: number) {
+    this.voices = clips.map(({ clip, gain, track }) => ({
+      clip, gain,
       from: Math.round(clip.start * RATE),
       to: Math.round((clip.start + clip.dur) * RATE),
       feed: null,
@@ -189,7 +189,7 @@ class Mixer {
     const L = new Float32Array(n), R = new Float32Array(n);
     for (const v of this.voices) {
       const lo = Math.max(a, v.from), hi = Math.min(a + n, v.to);
-      if (hi > lo) await (v.feed ??= v.make()).addTo(L, R, lo - a, hi - lo, v.clip.volume);
+      if (hi > lo) await (v.feed ??= v.make()).addTo(L, R, lo - a, hi - lo, v.gain);
       if (v.to <= a + n && v.feed) { v.feed.close(); v.feed = null; v.to = -1; }
     }
     for (let i = 0; i < n; i++) { // what the speakers would have done with anything too loud

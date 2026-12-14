@@ -625,7 +625,7 @@ function syncMedia() {
         }
       }
     }
-    o.gain.gain.value = active && playing && !track.muted && !c.noAudio ? c.volume : 0;
+    o.gain.gain.value = active && playing && !track.muted && !c.noAudio ? c.volume * (track.volume ?? 1) : 0;
   }
   if (!playing) { hold = null; return; }
   const now = performance.now();
@@ -930,12 +930,19 @@ function speedSlider(speed: number) {
   return `<label>Speed <span class="val">${speedText(speed)}</span><input type="range" data-f="speed" min="-2" max="2" step="0.02" value="${Math.log2(speed)}"></label>`;
 }
 
+const MAX_VOLUME = 4; // 400%: enough to bring up a quiet recording; anything louder than the speakers can go is clipped
+const volumeText = (v: number) => `${Math.round(v * 100)}%`;
+function volumeSlider(volume: number) {
+  return `<label>Volume <span class="val">${volumeText(volume)}</span><input type="range" data-f="volume" min="0" max="${MAX_VOLUME}" step="0.01" value="${volume}"></label>`;
+}
+
 function renderInspector() {
   const f = findClip(selectedId);
   const tr = f ? undefined : selectedTrack();
   if (tr) {
     inspector.innerHTML = `<h3>${esc(tr.name)}</h3>${speedSlider(tr.speed || 1)}
-      <p class="hint">Changes every clip on the track together, and the gaps between them.</p>`;
+      <p class="hint">Changes every clip on the track together, and the gaps between them.</p>
+      ${tr.kind === 'media' ? volumeSlider(tr.volume ?? 1) : ''}`;
     return;
   }
   if (!f) {
@@ -950,7 +957,7 @@ function renderInspector() {
     html += shapesInspector(c);
   } else if (timed(c)) {
     html += speedSlider(speedOf(c));
-    if (!c.noAudio) html += `<label>Volume<input type="range" data-f="volume" min="0" max="1" step="0.01" value="${c.volume}"></label>`;
+    if (!c.noAudio) html += volumeSlider(c.volume);
   }
   const mates = linkMates(c).length;
   if (mates) html += `<p class="hint">Merged with ${mates} other clip${mates > 1 ? 's' : ''}: they move, split and delete together. Right-click the clip to unmerge.</p>`;
@@ -974,14 +981,17 @@ inspector.addEventListener('input', e => { // live preview while sliding
     input.parentElement!.querySelector('.val')!.textContent = speedText(sliderSpeed(+input.value));
     return;
   }
+  if (input.dataset.f === 'volume') input.parentElement!.querySelector('.val')!.textContent = volumeText(+input.value);
   const f = findClip(selectedId);
-  if (f) applyControl(f.clip, e.target as HTMLInputElement);
+  if (f) applyControl(f.clip, input);
+  else if (input.dataset.f === 'volume' && selectedTrack()) selectedTrack()!.volume = +input.value; // heard at once
 });
 inspector.addEventListener('change', e => {
   const input = e.target as HTMLInputElement;
   const f = findClip(selectedId), field = input.dataset.f;
   const tr = f ? undefined : selectedTrack();
   if (tr && field === 'speed') { setTrackSpeed(tr, sliderSpeed(+input.value)); return; }
+  if (tr && field === 'volume') { tr.volume = +input.value; commit(); return; }
   if (!f || !field) return;
   const { clip: c, track } = f;
   const v = +input.value;

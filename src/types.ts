@@ -68,6 +68,8 @@ export interface Track {
   audio?: boolean;
   /** Speed last set for the whole track (1 if absent). It has already been applied to the clips. */
   speed?: number;
+  /** Media tracks only: how loud the whole track is, multiplying each clip's own volume (1 if absent; above 1 is louder than the file). */
+  volume?: number;
   name: string;
   muted: boolean;
   hidden: boolean;
