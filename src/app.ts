@@ -930,10 +930,17 @@ function speedSlider(speed: number) {
   return `<label>Speed <span class="val">${speedText(speed)}</span><input type="range" data-f="speed" min="-2" max="2" step="0.02" value="${Math.log2(speed)}"></label>`;
 }
 
-const MAX_VOLUME = 4; // 400%: enough to bring up a quiet recording; anything louder than the speakers can go is clipped
-const volumeText = (v: number) => `${Math.round(v * 100)}%`;
-function volumeSlider(volume: number) {
-  return `<label>Volume <span class="val">${volumeText(volume)}</span><input type="range" data-f="volume" min="0" max="${MAX_VOLUME}" step="0.01" value="${volume}"></label>`;
+// Volume is stored as gain (what each sample is multiplied by) but set and shown as loudness, because
+// that is what "twice as loud" means to an ear: it takes about +10 dB, 3.16 times the gain, to sound
+// twice as loud. So 200% is 3.16x gain and 400% is 10x (+20 dB).
+const MAX_LOUDNESS = 4;
+const LOUD_EXP = Math.log2(10) / 2; // gain = loudness ^ 1.66
+const gainOf = (loudness: number) => Math.pow(loudness, LOUD_EXP);
+const loudnessOf = (gain: number) => Math.pow(gain, 1 / LOUD_EXP);
+const volumeText = (loudness: number) => `${Math.round(loudness * 100)}%`;
+function volumeSlider(gain: number) {
+  const v = Math.min(MAX_LOUDNESS, loudnessOf(gain));
+  return `<label>Volume <span class="val">${volumeText(v)}</span><input type="range" data-f="volume" min="0" max="${MAX_LOUDNESS}" step="0.01" value="${v}"></label>`;
 }
 
 function renderInspector() {
@@ -972,7 +979,7 @@ function applyControl(c: Clip, input: HTMLInputElement) {
   if (!field || (input.type !== 'range' && input.type !== 'color')) return false;
   const ok = c.type === 'shapes' ? effectOf(c).controls.some(k => k.field === field) : field === 'volume';
   if (!ok) return false;
-  (c as unknown as Record<string, number | string>)[field] = input.type === 'color' ? input.value : +input.value;
+  (c as unknown as Record<string, number | string>)[field] = input.type === 'color' ? input.value : field === 'volume' ? gainOf(+input.value) : +input.value;
   return true;
 }
 inspector.addEventListener('input', e => { // live preview while sliding
@@ -984,14 +991,14 @@ inspector.addEventListener('input', e => { // live preview while sliding
   if (input.dataset.f === 'volume') input.parentElement!.querySelector('.val')!.textContent = volumeText(+input.value);
   const f = findClip(selectedId);
   if (f) applyControl(f.clip, input);
-  else if (input.dataset.f === 'volume' && selectedTrack()) selectedTrack()!.volume = +input.value; // heard at once
+  else if (input.dataset.f === 'volume' && selectedTrack()) selectedTrack()!.volume = gainOf(+input.value); // heard at once
 });
 inspector.addEventListener('change', e => {
   const input = e.target as HTMLInputElement;
   const f = findClip(selectedId), field = input.dataset.f;
   const tr = f ? undefined : selectedTrack();
   if (tr && field === 'speed') { setTrackSpeed(tr, sliderSpeed(+input.value)); return; }
-  if (tr && field === 'volume') { tr.volume = +input.value; commit(); return; }
+  if (tr && field === 'volume') { tr.volume = gainOf(+input.value); commit(); return; }
   if (!f || !field) return;
   const { clip: c, track } = f;
   const v = +input.value;
